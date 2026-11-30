@@ -1,6 +1,6 @@
 {
   "name": "ciki-helper",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "private": true,
   "type": "module",
   "description": "在源文档页一键剪藏到 Ciki 的 Chrome MV3 插件",
