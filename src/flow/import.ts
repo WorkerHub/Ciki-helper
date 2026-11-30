@@ -59,8 +59,8 @@ import {
   saveSettings
 } from "@/shared/settings"
 
-/** ciki 的 contentJson 上限（契约：800,000 字节）。 */
-export const MAX_CONTENT_JSON_BYTES = 800_000
+/** ciki 的 contentJson 上限（契约：1,000,000 字节）。 */
+export const MAX_CONTENT_JSON_BYTES = 1_000_000
 
 export interface ImportJob {
   runId: string
