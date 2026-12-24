@@ -163,12 +163,15 @@ describe("图片地址：本站图床保留、危险地址丢弃", () => {
     expect(cleaned).not.toContain("data-original-src")
   })
 
-  it("带类别前缀的本站图床地址（imports/、pages/）也原样保留", () => {
+  it("带类别前缀的本站图床地址（imports/、pages/，含 svg）也原样保留", () => {
     for (const prefix of ["imports", "pages"]) {
       const cleaned = img(`/api/files/${prefix}/${UUID}.png`)
       expect(cleaned).toContain(`src="/api/files/${prefix}/${UUID}.png"`)
       expect(cleaned).not.toContain("data-original-src")
     }
+    const svgCleaned = img(`/api/files/imports/${UUID}.svg`)
+    expect(svgCleaned).toContain(`src="/api/files/imports/${UUID}.svg"`)
+    expect(svgCleaned).not.toContain("data-original-src")
   })
 
   it("合规内联图（png base64）保留", () => {

@@ -18,9 +18,9 @@ export interface Attachment {
   filename: string
   mediaType: string
   downloadUrl: string
-  /** Confluence 认为它是图片（含 svg/bmp，ciki 不收）。 */
+  /** Confluence 认为它是图片（含 bmp 等 ciki 不收的格式）。 */
   isImage: boolean
-  /** ciki 的图床收的格式：png/jpg/jpeg/gif/webp。 */
+  /** ciki 的图床收的格式：png/jpg/jpeg/gif/webp/svg。 */
   uploadable: boolean
 }
 

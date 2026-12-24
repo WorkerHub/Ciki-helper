@@ -22,9 +22,16 @@ export interface FetchedBytes {
   byteLength: number
 }
 
+export interface CapturedPageDom {
+  title: string
+  html: string
+  pageUrl: string
+}
+
 export type RequestMessage =
   /** content script / popup 请求开确认小窗。 */
   | { type: "run:prepare"; tabId?: number; probe?: PageProbe }
+  | { type: "confluence:dom"; tabId: number; pageUrl: string }
   | { type: "confluence:json"; url: string }
   | { type: "confluence:bytes"; url: string }
   /** 站外图床的字节下载：不带浏览器会话，只认用户为该域名授予的可选权限。 */
@@ -35,6 +42,7 @@ export type RequestMessage =
   | { type: "bridge:status"; ok: boolean; message: string; src: string }
   | { type: "settings:changed" }
   | { type: "page:start" }
+  | { type: "page:capture-dom" }
 
 export type Reply<T> =
   | { ok: true; data: T }

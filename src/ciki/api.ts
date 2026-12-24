@@ -119,13 +119,17 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
+export const CIKI_TIMEOUT_MS = 30_000
+
 export class ImportApi {
   private readonly base: string
   private readonly token: string
+  private readonly timeoutMs: number
 
-  constructor(baseUrl: string, token: string) {
+  constructor(baseUrl: string, token: string, timeoutMs = CIKI_TIMEOUT_MS) {
     this.base = baseUrl.replace(/\/+$/, "")
     this.token = token.trim()
+    this.timeoutMs = timeoutMs
   }
 
   private async request(
@@ -138,6 +142,7 @@ export class ImportApi {
       response = await fetch(url, {
         ...init,
         credentials: "omit",
+        signal: init.signal ?? AbortSignal.timeout(this.timeoutMs),
         headers: {
           Authorization: `Bearer ${this.token}`,
           Accept: "application/json",
@@ -145,8 +150,20 @@ export class ImportApi {
         }
       })
     } catch (error) {
+      const name = error instanceof Error ? error.name : ""
+      if (name === "TimeoutError" || name === "AbortError") {
+        throw new ImportError(
+          "NETWORK",
+          `请求 ciki 超时（${Math.round(this.timeoutMs / 1000)} 秒没有响应）`,
+          {
+            title: "请求 ciki 超时",
+            hint: "ciki 响应太慢或暂时不可达，稍后再试。"
+          }
+        )
+      }
       const message = error instanceof Error ? error.message : String(error)
       throw new ImportError("NETWORK", message, {
+        title: "连不上 ciki",
         hint: "连不上 ciki：检查设置里的 ciki 地址，以及浏览器是否给这个域名授权了插件访问。"
       })
     }
@@ -156,12 +173,33 @@ export class ImportApi {
       })
     }
     if (response.status === 413) {
+      const body = asRecord(await readJson(response))
+      if (asString(body.code) === "FILE_TOO_LARGE") {
+        const limitBytes =
+          typeof body.limitBytes === "number" && body.limitBytes > 0
+            ? body.limitBytes
+            : 0
+        const limitText = limitBytes
+          ? `${Math.round(limitBytes / 1024 / 1024)} MB`
+          : "上限"
+        const detail =
+          asString(body.error) || `文件体积超过 ciki 上限（${limitText}）`
+        throw new ImportError("PAYLOAD_TOO_LARGE", detail, {
+          title: "文件超出 ciki 大小上限",
+          hint: "请缩小图片体积后再剪藏。",
+          status: 413
+        })
+      }
       throw new ImportError("PAYLOAD_TOO_LARGE", "ciki 拒收（413）", {
         status: 413
       })
     }
     if (response.status === 429) {
-      throw new ImportError("RATE_LIMITED", "ciki 返回 429", { status: 429 })
+      throw new ImportError("RATE_LIMITED", "ciki 返回 429", {
+        title: "ciki 正在限流",
+        hint: "ciki 返回了限流响应，请稍后再手动重试。",
+        status: 429
+      })
     }
     if (!response.ok) {
       const body = asRecord(await readJson(response))
@@ -174,7 +212,11 @@ export class ImportApi {
           status: response.status
         })
       }
-      throw new ImportError("HTTP", detail, { status: response.status })
+      throw new ImportError("HTTP", detail, {
+        title: "ciki 接口返回异常",
+        hint: "看下面的状态码与错误信息；如果反复出现，请检查 ciki 服务状态或联系维护者。",
+        status: response.status
+      })
     }
     return readJson(response)
   }

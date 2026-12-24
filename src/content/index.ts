@@ -7,16 +7,21 @@
  * 用 activeTab 按需注入 —— 所以入口必须幂等。
  */
 
-import type { PageProbe } from "@/shared/messages"
-import { sendMessage } from "@/shared/messages"
+import { capturePageDom } from "@/convert/dom"
+import { ImportError } from "@/shared/errors"
+import type { PageProbe, Reply } from "@/shared/messages"
+import { fail, ok, sendMessage } from "@/shared/messages"
 import {
-  isSameOrigin,
   loadSettings,
-  originOf,
-  type Settings
+  normalizeHttpUrl,
+  resolveSiteRoles
 } from "@/shared/settings"
 import { createBridge } from "./bridge"
-import { mountConfluenceButton } from "./confluence"
+import {
+  BUTTON_ID,
+  mountConfluenceButton,
+  unmountConfluenceButton
+} from "./confluence"
 import { probeConfluencePage } from "./probe"
 
 const GUARD = "__cikiHelperMounted"
@@ -40,22 +45,22 @@ function currentProbe(): PageProbe {
   }
 }
 
-async function startRun(): Promise<void> {
-  if (starting) return
-  const probe = currentProbe()
-  if (!probe.pageId) {
-    console.info("[ciki] 当前页没有 pageId，可能不是源站的内容页")
-    return
+async function startRun(): Promise<Reply<{ runId: string }>> {
+  if (starting) {
+    return fail(new ImportError("UNEXPECTED", "确认小窗正在打开，请稍候"))
   }
+  const probe = currentProbe()
   starting = true
   try {
-    const reply = await sendMessage<{ runId: string }>({
-      type: "run:prepare",
-      probe
-    })
+    // ISOLATED world 读不到页面挂载的 window.AJS.params：未探测到 pageId 时
+    // 不传 probe，让后台在 MAIN world 里再做一次兜底探测。
+    const reply = await sendMessage<{ runId: string }>(
+      probe.pageId ? { type: "run:prepare", probe } : { type: "run:prepare" }
+    )
     if (!reply.ok) {
       console.warn(`[ciki] 打开确认小窗失败：${reply.message}`)
     }
+    return reply
   } finally {
     starting = false
   }
@@ -69,8 +74,27 @@ function listenForPopup(): void {
       sendResponse: (value: unknown) => void
     ) => {
       if (message?.type === "page:start") {
-        void startRun().then(() => sendResponse({ ok: true }))
+        void startRun().then(sendResponse)
         return true
+      }
+      if (message?.type === "page:capture-dom") {
+        const captured = capturePageDom(document, window.location.href)
+        if (!captured) {
+          sendResponse(
+            fail(
+              new ImportError(
+                "NOT_FOUND",
+                "当前页找不到正文区域（#main-content / .wiki-content）",
+                {
+                  hint: "请确认已打开一篇源站文档页并加载完成，或到设置里切换为 REST API 读取。"
+                }
+              )
+            )
+          )
+        } else {
+          sendResponse(ok(captured))
+        }
+        return false
       }
       return false
     }
@@ -78,14 +102,46 @@ function listenForPopup(): void {
 }
 
 function mountConfluence(): void {
-  const probed = probeConfluencePage()
-  if (!probed.pageId) return
-  mountConfluenceButton(probed, () => {
-    void startRun()
-  })
+  let lastPageId = ""
+  const sync = () => {
+    const probed = probeConfluencePage()
+    lastPageId = probed.pageId
+    if (probed.pageId) {
+      mountConfluenceButton(probed, () => {
+        void startRun()
+      })
+    } else {
+      unmountConfluenceButton()
+    }
+  }
+
+  sync()
+  // Confluence Cloud 等 SPA 站点切换文档时不会整页刷新：监听路由与 DOM 变化按需补挂/摘除按钮。
+  let lastHref = window.location.href
+  let scheduled = false
+  const scheduleSync = () => {
+    if (scheduled) return
+    scheduled = true
+    window.setTimeout(() => {
+      scheduled = false
+      sync()
+    }, 150)
+  }
+  window.addEventListener("popstate", scheduleSync)
+  window.addEventListener("hashchange", scheduleSync)
+  if (typeof MutationObserver !== "undefined" && document.body) {
+    const observer = new MutationObserver(() => {
+      const hrefChanged = window.location.href !== lastHref
+      if (hrefChanged) lastHref = window.location.href
+      if (hrefChanged || (lastPageId && !document.getElementById(BUTTON_ID))) {
+        scheduleSync()
+      }
+    })
+    observer.observe(document.body, { childList: true, subtree: true })
+  }
 }
 
-async function mountBridge(settings: Settings): Promise<void> {
+async function mountBridge(): Promise<void> {
   const bridge = createBridge({
     fetchBytes: (src) =>
       sendMessage<BridgeBytes>({ type: "bridge:fetch", src }),
@@ -95,7 +151,8 @@ async function mountBridge(settings: Settings): Promise<void> {
         window.location.origin
       )
     },
-    isAllowedSrc: (src) => isSameOrigin(src, settings.confluenceUrl),
+    // 站内图与站外 http(s) 图都交给后台分流：源站同源带登录态，站外图一律 credentials: "omit"
+    isAllowedSrc: (src) => Boolean(normalizeHttpUrl(src)),
     onFailure: (message, src) => {
       void sendMessage({ type: "bridge:status", ok: false, message, src })
     },
@@ -123,14 +180,13 @@ async function main(): Promise<void> {
   listenForPopup()
 
   const settings = await loadSettings()
-  const here = window.location.origin
-  const confluenceOrigin = originOf(settings.confluenceUrl)
-  const cikiOrigin = originOf(settings.cikiUrl)
+  const roles = resolveSiteRoles(window.location.href, settings)
 
-  if (confluenceOrigin && confluenceOrigin === here) {
+  if (roles.confluence) {
     mountConfluence()
-  } else if (cikiOrigin && cikiOrigin === here) {
-    await mountBridge(settings)
+  }
+  if (roles.ciki) {
+    await mountBridge()
   }
 }
 

@@ -148,6 +148,12 @@ export function cleanConfluenceHtml(html: string): string {
           .join("\n")
       : (codeCell.textContent ?? "").replace(/\u00a0/g, " ")
     const nextPre = doc.createElement("pre")
+    const collapsed =
+      blockEl.getAttribute("data-collapsed") ??
+      tableEl?.getAttribute("data-collapsed")
+    if (collapsed === "true" || collapsed === "false") {
+      nextPre.setAttribute("data-collapsed", collapsed)
+    }
     const code = doc.createElement("code")
     if (lang && /^[a-z0-9+#-]+$/.test(lang))
       code.setAttribute("class", `language-${lang}`)

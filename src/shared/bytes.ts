@@ -20,11 +20,17 @@ export function arrayBufferToDataUrl(
 }
 
 export function dataUrlToBlob(dataUrl: string): { blob: Blob; type: string } {
-  const match = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/.exec(dataUrl)
-  if (!match) throw new ImportError("BAD_RESPONSE", "图片数据不是 data URL")
-  const type = match[1] || "application/octet-stream"
-  const isBase64 = Boolean(match[2])
-  const payload = match[3]
+  const comma = dataUrl.indexOf(",")
+  if (!dataUrl.startsWith("data:") || comma < 0) {
+    throw new ImportError("BAD_RESPONSE", "图片数据不是 data URL")
+  }
+  const header = dataUrl.slice(5, comma)
+  const parts = header.split(";").map((part) => part.trim())
+  const type = parts[0] || "application/octet-stream"
+  const isBase64 = parts
+    .slice(1)
+    .some((part) => part.toLowerCase() === "base64")
+  const payload = dataUrl.slice(comma + 1)
   if (!isBase64) {
     return { blob: new Blob([decodeURIComponent(payload)], { type }), type }
   }

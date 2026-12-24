@@ -10,13 +10,27 @@ import {
   ConfluenceQueue,
   type QueueSnapshot
 } from "@/background/confluence-queue"
-import { fetchExternalBytes } from "@/background/external-image"
+import {
+  EXTERNAL_IMAGE_TIMEOUT_MS,
+  fetchExternalBytes
+} from "@/background/external-image"
 import { installImageRelay, RELAY_CONFIG } from "@/content/relay"
 import { arrayBufferToDataUrl } from "@/shared/bytes"
 import { ImportError } from "@/shared/errors"
-import { baseMimeType, normalizeImageType } from "@/shared/image-type"
-import type { FetchedBytes, PageProbe, RequestMessage } from "@/shared/messages"
-import { fail, ok } from "@/shared/messages"
+import {
+  describeImageTooLarge,
+  describeRejectedImageType,
+  isAcceptedImageType,
+  maxImageBytesFor,
+  resolveImageContentType
+} from "@/shared/image-type"
+import type {
+  CapturedPageDom,
+  FetchedBytes,
+  PageProbe,
+  RequestMessage
+} from "@/shared/messages"
+import { fail, ok, sendToTab } from "@/shared/messages"
 import {
   loadQueueSnapshot,
   putRun,
@@ -32,24 +46,33 @@ import {
 
 const CONTENT_SCRIPT_ID = "ciki-content"
 
-let queue: ConfluenceQueue | null = null
+let queuePromise: Promise<ConfluenceQueue> | null = null
+let syncChain: Promise<void> = Promise.resolve()
 
 async function getQueue(): Promise<ConfluenceQueue> {
-  if (queue) return queue
-  const snapshot = await loadQueueSnapshot()
-  queue = new ConfluenceQueue(
-    {
-      fetch: (url, init) => fetch(url, init),
-      now: () => Date.now(),
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-      random: () => Math.random(),
-      onRecord: (state: QueueSnapshot) => {
-        void saveQueueSnapshot(state)
-      }
-    },
-    snapshot
-  )
-  return queue
+  if (!queuePromise) {
+    queuePromise = loadQueueSnapshot()
+      .then(
+        (snapshot) =>
+          new ConfluenceQueue(
+            {
+              fetch: (url, init) => fetch(url, init),
+              now: () => Date.now(),
+              sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+              random: () => Math.random(),
+              onRecord: (state: QueueSnapshot) => {
+                void saveQueueSnapshot(state)
+              }
+            },
+            snapshot
+          )
+      )
+      .catch((error) => {
+        queuePromise = null
+        throw error
+      })
+  }
+  return queuePromise
 }
 
 /** 只允许请求用户填的那一个 Confluence 实例（协议 + 域名 + 端口都要对上）。 */
@@ -90,26 +113,69 @@ async function fetchJson(url: string): Promise<{ json: unknown }> {
 }
 
 /** 导出给测试：附件字节下载 + MIME 归一（ciki 只认白名单里的四种）。 */
-export async function fetchBytes(url: string): Promise<FetchedBytes> {
+export async function fetchBytes(
+  url: string,
+  options: { requireImage?: boolean } = {}
+): Promise<FetchedBytes> {
   await assertAllowed(url)
   const instance = await getQueue()
   const response = await instance.fetch(url)
+  const filename = filenameFromUrl(url)
+  const rawType = response.headers.get("content-type") || ""
+  const { declared, contentType: resolvedImageType } = resolveImageContentType(
+    rawType,
+    filename
+  )
+  // 粘贴补抓（bridge:fetch）会直接把字节交给网页侧：必须严格校验响应是白名单图片，
+  // 绝不能把源站的 HTML / JSON / 非图片附件借登录态读出来交回给页面。
+  if (options.requireImage && !isAcceptedImageType(resolvedImageType)) {
+    throw new ImportError("BAD_RESPONSE", describeRejectedImageType(declared))
+  }
+  const contentType = resolvedImageType || declared
+  const maxBytes = maxImageBytesFor(contentType)
+  const declaredLength = Number.parseInt(
+    response.headers.get("content-length") || "",
+    10
+  )
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    throw new ImportError(
+      "PAYLOAD_TOO_LARGE",
+      describeImageTooLarge(contentType)
+    )
+  }
   const buffer = await response.arrayBuffer()
   if (!buffer.byteLength) {
     throw new ImportError("HTTP", "附件下载回来是空的（可能是权限或附件已删）")
   }
-  const filename = filenameFromUrl(url)
-  const rawType = response.headers.get("content-type") || ""
-  // 归一成 ciki 认的 MIME（去 ;charset=、image/jpg→image/jpeg、按扩展名兜底）：
-  // 带参数的 data URL 与 contentType 会被 ciki 的校验直接判非法。
-  const contentType =
-    normalizeImageType(rawType, filename) || baseMimeType(rawType)
+  if (buffer.byteLength > maxBytes) {
+    throw new ImportError(
+      "PAYLOAD_TOO_LARGE",
+      describeImageTooLarge(contentType)
+    )
+  }
+  // 归一成 ciki 认的 MIME（去 ;charset=、image/jpg→image/jpeg、image/svg→image/svg+xml、
+  // 通用二进制按扩展名兜底）：带参数的 data URL 与 contentType 会被 ciki 的校验判非法。
   return {
     dataUrl: arrayBufferToDataUrl(buffer, contentType),
     contentType,
     filename,
     byteLength: buffer.byteLength
   }
+}
+
+/**
+ * 粘贴/编辑页补抓的统一出口：
+ * - 与源站同源 → 走 ConfluenceQueue（带浏览器登录态、串行限速、严格图片类型校验）；
+ * - 站外第三方 http(s) 图 → 走 fetchExternalBytes（绝不带登录态；已授权域名直接拉，未授权先以 CORS 试公开图床）。
+ */
+export async function fetchBridgeBytes(url: string): Promise<FetchedBytes> {
+  const settings = await loadSettings()
+  if (settings.confluenceUrl && isSameOrigin(url, settings.confluenceUrl)) {
+    return fetchBytes(url, { requireImage: true })
+  }
+  return fetchExternalBytes(url, {}, EXTERNAL_IMAGE_TIMEOUT_MS, {
+    allowCorsFallback: true
+  })
 }
 
 async function prepareRun(
@@ -145,10 +211,55 @@ async function prepareRun(
   return { runId }
 }
 
-/** popup 触发时的兜底探测：注入 probe 的逻辑等价于 content script 的那份。 */
+async function captureTabDom(tabId: number): Promise<CapturedPageDom> {
+  const settings = await loadSettings()
+  if (!settings.confluenceUrl) {
+    throw new ImportError("UNEXPECTED", "还没填写源站地址", {
+      hint: "点插件图标 →「设置」填源站地址，并允许访问该域名。"
+    })
+  }
+  let reply = await sendToTab<CapturedPageDom>(tabId, {
+    type: "page:capture-dom"
+  })
+  if (!reply.ok) {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        files: ["content.js"]
+      })
+      reply = await sendToTab<CapturedPageDom>(tabId, {
+        type: "page:capture-dom"
+      })
+    } catch {
+      // 标签页已关闭或无权限注入时沿用下方报错
+    }
+  }
+  if (!reply.ok) {
+    throw new ImportError(
+      reply.code === "NOT_FOUND" ? "NOT_FOUND" : "NOT_FOUND",
+      reply.code === "NOT_FOUND"
+        ? reply.message
+        : "读不到原标签页的正文（标签页可能已关闭或跳转）",
+      {
+        hint:
+          reply.hint ||
+          "回到源站文档页重新点击「剪藏到 Ciki」，或到设置里切换为 REST API 读取。"
+      }
+    )
+  }
+  if (!isSameOrigin(reply.data.pageUrl, settings.confluenceUrl)) {
+    throw new ImportError("UNEXPECTED", "原标签页已离开已配置的源站", {
+      hint: "请回到源站文档页重新点击剪藏。"
+    })
+  }
+  return reply.data
+}
+
+/** popup / 内容页兜底探测：在 MAIN world 里跑，才能读到页面挂载的 AJS.params。 */
 async function probeTab(tabId: number): Promise<PageProbe> {
   const [injection] = await chrome.scripting.executeScript({
     target: { tabId },
+    world: "MAIN",
     func: () => {
       const meta = document.querySelector('meta[name="ajs-page-id"]')
       const metaId = meta?.getAttribute("content") || ""
@@ -187,8 +298,16 @@ async function installRelay(tabId: number): Promise<{ installed: boolean }> {
   return { installed: true }
 }
 
-/** 按已授权域名注册 / 更新 / 注销内容脚本。没授权就什么都不注册。 */
-async function syncContentScripts(): Promise<void> {
+/** 按已授权域名注册 / 更新 / 注销内容脚本。串行执行，避免事件并发导致重复注册或误注销。 */
+function syncContentScripts(): Promise<void> {
+  syncChain = syncChain.then(
+    () => runSyncContentScripts(),
+    () => runSyncContentScripts()
+  )
+  return syncChain
+}
+
+async function runSyncContentScripts(): Promise<void> {
   const settings = await loadSettings()
   const origins = [
     originOf(settings.confluenceUrl),
@@ -229,6 +348,60 @@ async function syncContentScripts(): Promise<void> {
   }
 }
 
+/** 按消息类型校验 sender 边界：内部消息只认扩展页面，桥接消息只认已配置的 ciki 标签页。 */
+export function assertMessageSender(
+  message: RequestMessage,
+  sender: chrome.runtime.MessageSender,
+  settings: Settings
+): void {
+  const runtimeId = chrome.runtime?.id
+  if (runtimeId && sender.id && sender.id !== runtimeId) {
+    throw new ImportError("UNEXPECTED", "拒绝来自外部扩展的消息")
+  }
+  const extensionPrefix =
+    typeof chrome.runtime?.getURL === "function"
+      ? chrome.runtime.getURL("")
+      : runtimeId
+        ? `chrome-extension://${runtimeId}/`
+        : ""
+  // options.html（open_in_tab: true）与 confirm.html（windows.create 弹窗）同样带有 sender.tab，
+  // 必须按 chrome-extension://<id>/ 识别扩展页，不能仅靠 sender.tab 判成普通网页。
+  const senderUrl = sender.url || sender.tab?.url || ""
+  const isExtensionPage =
+    !sender.tab ||
+    (Boolean(extensionPrefix) && senderUrl.startsWith(extensionPrefix))
+
+  switch (message.type) {
+    case "confluence:dom":
+    case "confluence:json":
+    case "confluence:bytes":
+    case "image:bytes":
+    case "queue:stats":
+    case "settings:changed":
+      if (!isExtensionPage) {
+        throw new ImportError("UNEXPECTED", "拒绝来自网页标签页的内部请求")
+      }
+      return
+    case "bridge:install":
+    case "bridge:fetch":
+    case "bridge:status":
+      if (isExtensionPage || !isSameOrigin(senderUrl, settings.cikiUrl)) {
+        throw new ImportError("UNEXPECTED", "拒绝非 ciki 页面发起的补抓请求")
+      }
+      return
+    case "run:prepare":
+      if (
+        !isExtensionPage &&
+        !isSameOrigin(senderUrl, settings.confluenceUrl)
+      ) {
+        throw new ImportError("UNEXPECTED", "拒绝非源站页面发起的剪藏请求")
+      }
+      return
+    default:
+      return
+  }
+}
+
 chrome.runtime.onInstalled.addListener(() => {
   void syncContentScripts()
 })
@@ -252,9 +425,15 @@ chrome.runtime.onMessage.addListener(
     sendResponse: (value: unknown) => void
   ) => {
     const run = async (): Promise<unknown> => {
-      switch (message?.type) {
+      if (!message?.type) {
+        return fail(new ImportError("UNEXPECTED", "未知消息"))
+      }
+      assertMessageSender(message, sender, await loadSettings())
+      switch (message.type) {
         case "run:prepare":
           return ok(await prepareRun(message, sender))
+        case "confluence:dom":
+          return ok(await captureTabDom(message.tabId))
         case "confluence:json":
           return ok(await fetchJson(message.url))
         case "confluence:bytes":
@@ -262,7 +441,7 @@ chrome.runtime.onMessage.addListener(
         case "image:bytes":
           return ok(await fetchExternalBytes(message.url))
         case "bridge:fetch":
-          return ok(await fetchBytes(message.src))
+          return ok(await fetchBridgeBytes(message.src))
         case "bridge:install": {
           const tabId = sender.tab?.id
           if (!tabId) throw new ImportError("UNEXPECTED", "拿不到当前标签页")

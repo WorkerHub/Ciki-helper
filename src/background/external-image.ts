@@ -14,9 +14,11 @@
 import { arrayBufferToDataUrl } from "@/shared/bytes"
 import { ImportError } from "@/shared/errors"
 import {
-  baseMimeType,
+  describeImageTooLarge,
+  describeRejectedImageType,
   isAcceptedImageType,
-  normalizeImageType
+  maxImageBytesFor,
+  resolveImageContentType
 } from "@/shared/image-type"
 import type { FetchedBytes } from "@/shared/messages"
 
@@ -25,6 +27,11 @@ export const EXTERNAL_IMAGE_TIMEOUT_MS = 15_000
 export interface ExternalImageDeps {
   fetch: (url: string, init: RequestInit) => Promise<Response>
   hasPermission: (pattern: string) => Promise<boolean>
+}
+
+export interface ExternalImageOptions {
+  /** 允许在未获宿主权限时以无 Cookie 的 CORS 模式尝试公开图床（供编辑页补抓使用）。 */
+  allowCorsFallback?: boolean
 }
 
 const DEFAULT_DEPS: ExternalImageDeps = {
@@ -64,14 +71,6 @@ function describeFetchFailure(
   return `连不上 ${host}（${message}）`
 }
 
-/** 类型不是 ciki 收的那四种时，说清楚拿回来的是什么。 */
-function describeType(contentType: string): string {
-  if (contentType.startsWith("image/")) {
-    return `图片格式 ciki 不收（${contentType}，只收 png/jpg/gif/webp）`
-  }
-  return `下载回来的不是图片（${contentType || "没有 content-type"}）`
-}
-
 /**
  * 取一张站外图的字节。
  * @param timeoutMs 单张超时（默认 15s；测试用短值验超时分支）
@@ -79,7 +78,8 @@ function describeType(contentType: string): string {
 export async function fetchExternalBytes(
   url: string,
   deps: Partial<ExternalImageDeps> = {},
-  timeoutMs = EXTERNAL_IMAGE_TIMEOUT_MS
+  timeoutMs = EXTERNAL_IMAGE_TIMEOUT_MS,
+  options: ExternalImageOptions = {}
 ): Promise<FetchedBytes> {
   const { fetch: doFetch, hasPermission } = { ...DEFAULT_DEPS, ...deps }
 
@@ -95,7 +95,8 @@ export async function fetchExternalBytes(
       `站外图地址不是 http(s)（${target.protocol}）`
     )
   }
-  if (!(await hasPermission(`${target.origin}/*`))) {
+  const permitted = await hasPermission(`${target.origin}/*`)
+  if (!permitted && !options.allowCorsFallback) {
     throw new ImportError("HOST_PERMISSION", `没有授权读取 ${target.host}`)
   }
 
@@ -105,9 +106,17 @@ export async function fetchExternalBytes(
       credentials: "omit",
       redirect: "follow",
       cache: "no-store",
+      ...(permitted ? {} : { mode: "cors" as const }),
       signal: AbortSignal.timeout(timeoutMs)
     })
   } catch (error) {
+    const name = error instanceof Error ? error.name : ""
+    if (!permitted && name !== "TimeoutError" && name !== "AbortError") {
+      throw new ImportError(
+        "HOST_PERMISSION",
+        `没有授权读取 ${target.host}，请点插件图标授权该域名后再重试`
+      )
+    }
     throw new ImportError(
       "NETWORK",
       describeFetchFailure(error, target.host, timeoutMs)
@@ -122,23 +131,32 @@ export async function fetchExternalBytes(
 
   const filename = filenameFromUrl(url)
   const rawType = response.headers.get("content-type") || ""
-  const declared = baseMimeType(rawType)
-  // 只有「声明不具体」时才按扩展名兜底：text/html / image/svg+xml 是真实答复，
-  // 不能因为 URL 结尾是 .png 就把登录页当图片塞给 ciki。
-  const generic =
-    !declared ||
-    declared === "application/octet-stream" ||
-    declared === "binary/octet-stream"
-  const contentType = generic
-    ? normalizeImageType(declared, filename)
-    : normalizeImageType(declared, "")
+  const { declared, contentType } = resolveImageContentType(rawType, filename)
   if (!isAcceptedImageType(contentType)) {
-    throw new ImportError("BAD_RESPONSE", describeType(declared))
+    throw new ImportError("BAD_RESPONSE", describeRejectedImageType(declared))
+  }
+
+  const maxBytes = maxImageBytesFor(contentType)
+  const declaredLength = Number.parseInt(
+    response.headers.get("content-length") || "",
+    10
+  )
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    throw new ImportError(
+      "PAYLOAD_TOO_LARGE",
+      describeImageTooLarge(contentType)
+    )
   }
 
   const buffer = await response.arrayBuffer()
   if (!buffer.byteLength) {
     throw new ImportError("BAD_RESPONSE", "下载回来是空的（可能没有这张图）")
+  }
+  if (buffer.byteLength > maxBytes) {
+    throw new ImportError(
+      "PAYLOAD_TOO_LARGE",
+      describeImageTooLarge(contentType)
+    )
   }
   return {
     dataUrl: arrayBufferToDataUrl(buffer, contentType),

@@ -40,6 +40,46 @@ const GALLERY_IMAGE_COUNT = 12
 const TOKEN = "fixture-token"
 
 let server: ChildProcess
+const nativeFetch = globalThis.fetch
+
+/**
+ * jsdom 替换了 globalThis.FormData，Node 原生 fetch 不识别它会退化成 "[object FormData]"。
+ * 在端到端夹具测试里把它转成真实的 multipart/form-data，让夹具能验到真实文件名、MIME 与字节体积。
+ */
+async function encodeJsdomFormData(
+  form: FormData
+): Promise<{ body: Uint8Array<ArrayBuffer>; contentType: string }> {
+  const boundary = `----cikiFixtureBoundary${Date.now()}`
+  const chunks: Buffer[] = []
+  for (const [name, value] of form.entries()) {
+    if (value instanceof Blob) {
+      const filename =
+        "name" in value && typeof value.name === "string"
+          ? value.name
+          : "upload.bin"
+      const type = value.type || "application/octet-stream"
+      const data = Buffer.from(await value.arrayBuffer())
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`
+        ),
+        data,
+        Buffer.from("\r\n")
+      )
+    } else {
+      chunks.push(
+        Buffer.from(
+          `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${String(value)}\r\n`
+        )
+      )
+    }
+  }
+  chunks.push(Buffer.from(`--${boundary}--\r\n`))
+  return {
+    body: new Uint8Array(Buffer.concat(chunks)),
+    contentType: `multipart/form-data; boundary=${boundary}`
+  }
+}
 
 async function waitFor(url: string): Promise<void> {
   for (let attempt = 0; attempt < 60; attempt += 1) {
@@ -89,6 +129,38 @@ function installChromeStub() {
   })
 
   const handle = async (message: RequestMessage): Promise<Reply<unknown>> => {
+    if (message.type === "confluence:dom") {
+      return {
+        ok: true,
+        data: {
+          title: "DOM 模式部署手册",
+          pageUrl: message.pageUrl,
+          html: `
+            <div class="toc-macro"><ul><li>目录</li></ul></div>
+            <p>这是直接从当前页 DOM 读取的正文。</p>
+            <div class="code panel pdl">
+              <div class="codeContent panelContent pdl">
+                <pre class="syntaxhighlighter-pre" data-syntaxhighlighter-params="brush: java; collapse: true">System.out.println("from dom");</pre>
+              </div>
+            </div>
+            <p><img class="confluence-embedded-image confluence-thumbnail"
+                    src="/download/thumbnails/${PAGE_ID}/arch.png"
+                    data-image-src="/download/attachments/${PAGE_ID}/arch.png"
+                    data-linked-resource-default-alias="arch.png"
+                    alt="架构图"></p>
+            <p><img class="confluence-embedded-image"
+                    src="/download/attachments/${PAGE_ID}/arch.svg"
+                    data-linked-resource-default-alias="arch.svg"
+                    alt="矢量架构图"></p>
+            <div class="mermaid">
+              <svg viewBox="0 0 120 60"><rect width="120" height="60"/></svg>
+            </div>
+            <p><img src="${EXTERNAL}/pic/flow.png" alt="站外图"></p>
+            <p>附件：<a class="confluence-embedded-file" href="/download/attachments/${PAGE_ID}/runbook.pdf" data-linked-resource-default-alias="runbook.pdf">部署手册</a></p>
+          `
+        }
+      }
+    }
     if (message.type === "confluence:json") {
       const response = await queue.fetch(message.url, {
         headers: { Accept: "application/json" }
@@ -201,6 +273,15 @@ const galleryJob: ImportJob = {
 let harness: { queue: ConfluenceQueue; waits: number[] }
 
 beforeAll(async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.body instanceof FormData) {
+      const encoded = await encodeJsdomFormData(init.body)
+      const headers = new Headers(init.headers)
+      headers.set("Content-Type", encoded.contentType)
+      return nativeFetch(input, { ...init, headers, body: encoded.body })
+    }
+    return nativeFetch(input, init)
+  }) as typeof fetch
   server = spawn("node", [resolve(process.cwd(), "test/servers/index.mjs")], {
     env: {
       ...process.env,
@@ -219,6 +300,7 @@ beforeAll(async () => {
     confluenceUrl: CONFLUENCE,
     cikiUrl: CIKI,
     importToken: TOKEN,
+    sourceReadMode: "rest",
     defaultParentId: null,
     defaultParentTitle: "",
     confluenceBase: ""
@@ -226,6 +308,7 @@ beforeAll(async () => {
 }, 30_000)
 
 afterAll(() => {
+  globalThis.fetch = nativeFetch
   server?.kill("SIGTERM")
 })
 
@@ -539,4 +622,67 @@ describe("预选空间的选择规则", () => {
   it("空列表回空串，不造无效空间 id", () => {
     expect(chooseSpaceId("1", [])).toBe("")
   })
+})
+
+describe("页面 DOM 读取模式（不请求源站 REST API）", () => {
+  it("零 /rest/api/* 请求，仍按原图下载地址转存站内图与站外图", async () => {
+    await fetch(`${CONFLUENCE}/__reset`)
+    await saveSettings({
+      sourceReadMode: "dom",
+      defaultSpaceId: "1",
+      defaultSpaceName: "默认空间"
+    })
+    const prepared = await prepareImport(job)
+    expect(prepared.confirm.sourceTitle).toBe("DOM 模式部署手册")
+    expect(prepared.context.prepared.refs).toHaveLength(4)
+
+    const result = await executeImport(
+      prepared.context,
+      {
+        title: prepared.confirm.sourceTitle,
+        spaceId: "1",
+        parentId: "101",
+        conflict: "create_copy"
+      },
+      () => undefined
+    )
+
+    expect(result.report.images.uploaded).toBe(4)
+    expect(result.report.images.failed).toEqual([])
+    expect(result.report.droppedMacros).toEqual(["toc"])
+    expect(result.report.attachmentLinks).toEqual([
+      {
+        filename: "runbook.pdf",
+        url: `${CONFLUENCE}/download/attachments/${PAGE_ID}/runbook.pdf`
+      }
+    ])
+
+    // 核对假 Confluence 收到的真实请求：绝不能出现任何 /rest/api/ 请求，只下载附件原图（含 SVG）
+    const logData = (await (await fetch(`${CONFLUENCE}/__log`)).json()) as {
+      entries: { port: string; path: string }[]
+    }
+    const confluencePaths = logData.entries
+      .filter((entry) => entry.port === "confluence" && entry.path !== "/__log")
+      .map((entry) => entry.path)
+    expect(confluencePaths.some((path) => path.startsWith("/rest/api/"))).toBe(
+      false
+    )
+    expect(confluencePaths).toEqual([
+      `/download/attachments/${PAGE_ID}/arch.png`,
+      `/download/attachments/${PAGE_ID}/arch.svg`
+    ])
+
+    const content = (await (await fetch(`${CIKI}/__page-content`)).json()) as {
+      title: string
+      contentJson: string
+    }
+    expect(content.contentJson).toContain('"collapsed":true')
+    expect(content.contentJson).toContain("from dom")
+    expect(content.contentJson).toContain("/api/files/imports/")
+    expect(content.contentJson).toMatch(
+      /\/api\/files\/imports\/[0-9a-f-]+\.svg/
+    )
+
+    await saveSettings({ sourceReadMode: "rest" })
+  }, 60_000)
 })

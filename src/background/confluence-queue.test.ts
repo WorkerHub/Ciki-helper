@@ -206,6 +206,29 @@ describe("Confluence 请求队列", () => {
     ).rejects.toMatchObject({ code: "NETWORK" })
   })
 
+  it("请求超时折成 NETWORK，避免阻塞串行队列", async () => {
+    const { deps } = harness()
+    const queue = new ConfluenceQueue(
+      {
+        ...deps,
+        fetch: (_url, init) =>
+          new Promise<Response>((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () =>
+              reject(init.signal?.reason)
+            )
+          })
+      },
+      null,
+      20
+    )
+    await expect(
+      queue.fetch("https://wiki.example.com/slow")
+    ).rejects.toMatchObject({
+      code: "NETWORK",
+      message: expect.stringContaining("超时")
+    })
+  })
+
   it("报告用的最短间隔按记录算得出来", async () => {
     const { deps } = harness({ randoms: [0.2, 0.8] })
     const queue = new ConfluenceQueue(deps)

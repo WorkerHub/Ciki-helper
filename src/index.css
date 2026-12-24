@@ -1,8 +1,7 @@
 @import "tailwindcss";
 
 /* 主题令牌照搬 Ciki 仓 web/src/index.css（Nova 风格，oklch），
-   插件页面没有主题切换，深色跟随系统。 */
-@custom-variant dark (&:is(.dark *));
+   插件页面没有主题切换，深色跟随系统（沿用 Tailwind v4 默认的 prefers-color-scheme）。 */
 
 @theme inline {
   --font-sans:

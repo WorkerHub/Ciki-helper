@@ -253,6 +253,16 @@ const confluence = createServer(async (req, res) => {
     return res.end(ICON)
   }
 
+  if (url.pathname === `/download/attachments/${PAGE_ID}/arch.svg`) {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#0052cc"/></svg>'
+    res.writeHead(200, {
+      "Content-Type": "image/svg+xml; charset=utf-8",
+      "Content-Length": Buffer.byteLength(svg)
+    })
+    return res.end(svg)
+  }
+
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
   res.end("not found")
 })
@@ -395,13 +405,28 @@ const ciki = createServer(async (req, res) => {
   if (url.pathname === "/api/import/files" && req.method === "POST") {
     const bytes = await readBody(req)
     if (!bytes.length) return sendJson(res, 400, { error: "empty" })
+    const rawHead = bytes.subarray(0, 512).toString("utf8")
+    const isSvg =
+      /Content-Type:\s*image\/svg\+xml/i.test(rawHead) ||
+      /filename="[^"]+\.svg"/i.test(rawHead)
+    const SVG_LIMIT = 2 * 1024 * 1024
+    if (isSvg && bytes.length > SVG_LIMIT) {
+      return sendJson(res, 413, {
+        error: "SVG file exceeds 2MB limit",
+        code: "FILE_TOO_LARGE",
+        limitBytes: SVG_LIMIT
+      })
+    }
     const id = randomUUID()
-    // 真实后端把转存图放在 imports 类别下（R2 治理批），夹具照实口径来，别用平铺假数据
-    const url = `/api/files/imports/${id}.png`
-    files.set(id, bytes)
+    const ext = isSvg ? "svg" : "png"
+    const contentType = isSvg ? "image/svg+xml" : "image/png"
+    const key = `imports/${id}.${ext}`
+    const fileUrl = `/api/files/${key}`
+    files.set(id, { bytes, contentType })
     return sendJson(res, 201, {
-      url,
-      contentType: "image/png",
+      key,
+      url: fileUrl,
+      contentType,
       size: bytes.length
     })
   }
@@ -440,18 +465,28 @@ const ciki = createServer(async (req, res) => {
   }
 
   if (url.pathname.startsWith("/api/files/")) {
-    // 平铺（存量）与 `<pages|imports>/<uuid>.png`（新前缀）两种形态都收
+    // 平铺（存量）与 `<pages|imports>/<uuid>.<png|svg>`（新前缀）两种形态都收
     const id = url.pathname
       .replace("/api/files/", "")
       .replace(/^(?:pages|imports)\//, "")
-      .replace(/\.png$/, "")
-    const bytes = files.get(id)
-    if (!bytes) return sendJson(res, 404, { error: "not found" })
+      .replace(/\.(?:png|svg)$/, "")
+    const entry = files.get(id)
+    if (!entry) return sendJson(res, 404, { error: "not found" })
     res.writeHead(200, {
-      "Content-Type": "image/png",
-      "Content-Length": bytes.length
+      "Content-Type": entry.contentType,
+      "Content-Length": entry.bytes.length
     })
-    return res.end(bytes)
+    return res.end(entry.bytes)
+  }
+
+  if (url.pathname === `/download/attachments/${PAGE_ID}/arch.svg`) {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#0052cc"/></svg>'
+    res.writeHead(200, {
+      "Content-Type": "image/svg+xml; charset=utf-8",
+      "Content-Length": Buffer.byteLength(svg)
+    })
+    return res.end(svg)
   }
 
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })
@@ -501,6 +536,16 @@ const external = createServer((req, res) => {
       res.end(ICON)
     }, 3000)
     return
+  }
+
+  if (url.pathname === `/download/attachments/${PAGE_ID}/arch.svg`) {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#0052cc"/></svg>'
+    res.writeHead(200, {
+      "Content-Type": "image/svg+xml; charset=utf-8",
+      "Content-Length": Buffer.byteLength(svg)
+    })
+    return res.end(svg)
   }
 
   res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" })

@@ -1,6 +1,6 @@
 /**
  * pageId / contextPath 探测 —— 从 smoke/content-probe.js 原样移植（已在目标实例验过）：
- * meta ajs-page-id → AJS.params → ?pageId= → /pages/{id}，contextPath 同理。
+ * meta ajs-page-id → AJS.params（MAIN world / 测试可用）→ ?pageId= → /pages/{id}，contextPath 同理。
  */
 export interface ProbedPage {
   pageId: string
