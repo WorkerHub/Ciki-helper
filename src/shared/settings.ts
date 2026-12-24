@@ -9,10 +9,14 @@
 
 export const SETTINGS_KEY = "settings"
 
+/** 源站正文读取方式：dom = 直接从已打开标签页 DOM 读取（不调 REST）；rest = 调 Confluence REST API。 */
+export type SourceReadMode = "dom" | "rest"
+
 export interface Settings {
   confluenceUrl: string
   cikiUrl: string
   importToken: string
+  sourceReadMode: SourceReadMode
   /** 上次剪藏选的空间；空间列表接口不给 isDefault 标记，所以自己记一个。 */
   defaultSpaceId: string
   defaultSpaceName: string
@@ -26,6 +30,7 @@ export const EMPTY_SETTINGS: Settings = {
   confluenceUrl: "",
   cikiUrl: "",
   importToken: "",
+  sourceReadMode: "dom",
   defaultSpaceId: "",
   defaultSpaceName: "",
   defaultParentId: null,
@@ -33,7 +38,11 @@ export const EMPTY_SETTINGS: Settings = {
   confluenceBase: ""
 }
 
-/** 只接受 http(s)，去掉尾斜杠与 hash：其它协议（file:/javascript:）一律不受理。 */
+export function normalizeReadMode(value: unknown): SourceReadMode {
+  return value === "rest" ? "rest" : "dom"
+}
+
+/** 只接受 http(s)，去掉尾斜杠、query 与 hash：其它协议（file:/javascript:）一律不受理。 */
 export function normalizeHttpUrl(raw: string): string | null {
   const trimmed = raw.trim()
   if (!trimmed) return null
@@ -47,7 +56,7 @@ export function normalizeHttpUrl(raw: string): string | null {
   if (!url.hostname) return null
   url.hash = ""
   const path = url.pathname.replace(/\/+$/, "")
-  return `${url.origin}${path}${url.search}`
+  return `${url.origin}${path}`
 }
 
 /** 站点 origin（协议 + 域名 + 端口）；非法地址返回空串。 */
@@ -73,6 +82,67 @@ export function isSameOrigin(url: string, raw: string): boolean {
   const normalized = normalizeHttpUrl(url)
   if (!normalized) return false
   return new URL(normalized).origin === origin
+}
+
+/** 某个页面 URL 是否落在已配置站点基址下（支持同源不同 path 前缀的部署）。 */
+export function matchesBaseUrl(
+  pageUrl: string,
+  configuredUrl: string
+): boolean {
+  const base = normalizeHttpUrl(configuredUrl)
+  const page = normalizeHttpUrl(pageUrl)
+  if (!base || !page) return false
+  const baseObj = new URL(base)
+  const pageObj = new URL(page)
+  if (baseObj.origin !== pageObj.origin) return false
+  const basePath = baseObj.pathname.replace(/\/+$/, "")
+  if (!basePath) return true
+  const pagePath = pageObj.pathname.replace(/\/+$/, "")
+  return pagePath === basePath || pagePath.startsWith(`${basePath}/`)
+}
+
+/**
+ * 判断当前页面应挂载哪种能力（源站入口按钮 / ciki 粘贴补抓桥）。
+ * 两站点分属不同 origin 时按 origin 分流；同源反代时按 path 最长前缀匹配，
+ * 若两者基址完全相同则两侧能力同时挂载。
+ */
+export function resolveSiteRoles(
+  pageUrl: string,
+  settings: Pick<Settings, "confluenceUrl" | "cikiUrl">
+): { confluence: boolean; ciki: boolean } {
+  const confluenceOrigin = originOf(settings.confluenceUrl)
+  const cikiOrigin = originOf(settings.cikiUrl)
+  const pageOrigin = originOf(pageUrl)
+  if (!pageOrigin) return { confluence: false, ciki: false }
+
+  if (confluenceOrigin && cikiOrigin && confluenceOrigin === cikiOrigin) {
+    if (pageOrigin !== confluenceOrigin) {
+      return { confluence: false, ciki: false }
+    }
+    const matchConfluence = matchesBaseUrl(pageUrl, settings.confluenceUrl)
+    const matchCiki = matchesBaseUrl(pageUrl, settings.cikiUrl)
+    if (matchConfluence && matchCiki) {
+      const confluencePath = new URL(
+        normalizeHttpUrl(settings.confluenceUrl)!
+      ).pathname.replace(/\/+$/, "")
+      const cikiPath = new URL(
+        normalizeHttpUrl(settings.cikiUrl)!
+      ).pathname.replace(/\/+$/, "")
+      if (confluencePath.length > cikiPath.length) {
+        return { confluence: true, ciki: false }
+      }
+      if (cikiPath.length > confluencePath.length) {
+        return { confluence: false, ciki: true }
+      }
+      return { confluence: true, ciki: true }
+    }
+    return { confluence: matchConfluence, ciki: matchCiki }
+  }
+
+  return {
+    confluence: Boolean(confluenceOrigin && confluenceOrigin === pageOrigin),
+    ciki: Boolean(cikiOrigin && cikiOrigin === pageOrigin)
+  }
 }
 
 export function isConfigured(settings: Settings): boolean {
@@ -111,7 +181,8 @@ function storageArea(): chrome.storage.StorageArea {
 export async function loadSettings(): Promise<Settings> {
   const stored = await storageArea().get(SETTINGS_KEY)
   const value = stored[SETTINGS_KEY] as Partial<Settings> | undefined
-  return { ...EMPTY_SETTINGS, ...(value ?? {}) }
+  const merged = { ...EMPTY_SETTINGS, ...(value ?? {}) }
+  return { ...merged, sourceReadMode: normalizeReadMode(merged.sourceReadMode) }
 }
 
 export async function saveSettings(

@@ -17,7 +17,11 @@ import {
   type ImportParent,
   type ImportSpace
 } from "@/ciki/api"
-import { indexAttachments, matchAttachment } from "@/confluence/attachments"
+import {
+  EMPTY_INDEX,
+  indexAttachments,
+  matchAttachment
+} from "@/confluence/attachments"
 import type {
   Attachment,
   ConfluenceContent,
@@ -29,6 +33,7 @@ import {
   loadContent
 } from "@/confluence/client"
 import { cleanConfluenceHtml } from "@/convert/cleaner"
+import { type PreparedDom, parseDomHtml, renderDom } from "@/convert/dom"
 import { isHostedImageSrc } from "@/convert/media"
 import { htmlToTiptapDoc } from "@/convert/schema"
 import {
@@ -45,8 +50,13 @@ import {
   ImportError,
   toImportError
 } from "@/shared/errors"
-import { isAcceptedImageType, normalizeImageType } from "@/shared/image-type"
-import type { PageProbe } from "@/shared/messages"
+import {
+  describeImageTooLarge,
+  isAcceptedImageType,
+  maxImageBytesFor,
+  normalizeImageType
+} from "@/shared/image-type"
+import type { CapturedPageDom, PageProbe } from "@/shared/messages"
 import { sendMessage } from "@/shared/messages"
 import {
   baseCandidates,
@@ -89,17 +99,23 @@ export interface ConfirmInput {
   externalImages: { count: number; patterns: string[]; hosts: string[] }
 }
 
+export type PreparedDocument =
+  | { mode: "dom"; dom: PreparedDom; refs: ImageRef[] }
+  | { mode: "rest"; storage: PreparedStorage; refs: ImageRef[] }
+
 export interface ImportContext {
   settings: Settings
   base: string
   content: ConfluenceContent
   attachments: ReturnType<typeof indexAttachments>
-  prepared: PreparedStorage
+  prepared: PreparedDocument
   api: ImportApi
   pageId: string
   spaces: ImportSpace[]
   parents: ParentOption[]
   warnings: string[]
+  /** 本次剪藏开始的时间戳，用于从全局队列快照里只统计这一次剪藏的源站请求。 */
+  startedAt: number
 }
 
 export interface ConfirmDecision {
@@ -300,25 +316,65 @@ export async function prepareImport(
     })
   }
 
-  const { base, content } = await resolveBase(
-    settings,
-    job.probe.contextPath,
-    job.probe.pageId
-  )
-
+  const startedAt = Date.now()
   const warnings: string[] = []
-  let attachments: Attachment[] = []
-  try {
-    attachments = await loadAttachments(base, job.probe.pageId)
-  } catch (error) {
-    const value = toImportError(error)
-    if (value.stop) throw value
-    warnings.push(
-      `附件清单没取到（${describeImportError(error)}），图片会全部按未转存处理`
+  let base: string
+  let content: ConfluenceContent
+  let attachments = EMPTY_INDEX
+  let prepared: PreparedDocument
+
+  if (settings.sourceReadMode === "dom") {
+    const domReply = await sendMessage<CapturedPageDom>({
+      type: "confluence:dom",
+      tabId: job.tabId,
+      pageUrl: job.probe.pageUrl
+    })
+    if (!domReply.ok) {
+      throw new ImportError(domReply.code, domReply.message, {
+        hint: domReply.hint,
+        status: domReply.status
+      })
+    }
+    const captured = domReply.data
+    base =
+      settings.confluenceBase ||
+      settings.confluenceUrl ||
+      originOf(captured.pageUrl)
+    content = {
+      pageId: job.probe.pageId,
+      title: captured.title || job.probe.documentTitle || "未命名页面",
+      storage: "",
+      selfUrl: captured.pageUrl || job.probe.pageUrl
+    }
+    const dom = parseDomHtml(
+      captured.html,
+      content.selfUrl,
+      settings.confluenceUrl
     )
+    prepared = { mode: "dom", dom, refs: dom.refs }
+  } else {
+    const resolved = await resolveBase(
+      settings,
+      job.probe.contextPath,
+      job.probe.pageId
+    )
+    base = resolved.base
+    content = resolved.content
+    let attachmentList: Attachment[] = []
+    try {
+      attachmentList = await loadAttachments(base, job.probe.pageId)
+    } catch (error) {
+      const value = toImportError(error)
+      if (value.stop) throw value
+      warnings.push(
+        `附件清单没取到（${describeImportError(error)}），图片会全部按未转存处理`
+      )
+    }
+    attachments = indexAttachments(attachmentList)
+    const storage = parseStorage(content.storage)
+    prepared = { mode: "rest", storage, refs: storage.refs }
   }
 
-  const prepared = parseStorage(content.storage)
   const api = new ImportApi(settings.cikiUrl, settings.importToken)
   const spaces = await api.spaces()
   if (spaces.length === 0) {
@@ -341,13 +397,14 @@ export async function prepareImport(
       settings,
       base,
       content,
-      attachments: indexAttachments(attachments),
+      attachments,
       prepared,
       api,
       pageId: job.probe.pageId,
       spaces,
       parents,
-      warnings
+      warnings,
+      startedAt
     },
     confirm: {
       sourceTitle: content.title,
@@ -399,7 +456,8 @@ const EXTENSION_BY_TYPE: Record<string, string> = {
   "image/png": "png",
   "image/jpeg": "jpg",
   "image/gif": "gif",
-  "image/webp": "webp"
+  "image/webp": "webp",
+  "image/svg+xml": "svg"
 }
 
 /** 上传用的文件名：URL 末段优先，没有可用扩展名时按 contentType 补一个。 */
@@ -457,7 +515,16 @@ async function uploadBlobOne(
       status: "failed",
       filename: source.filename,
       downloadUrl: source.url,
-      reason: `图片格式 ciki 不收（${contentType || "未知类型"}，只收 png/jpg/gif/webp）`
+      reason: `图片格式 ciki 不收（${contentType || "未知类型"}，只收 png/jpg/gif/webp/svg）`
+    }
+  }
+  const maxBytes = maxImageBytesFor(contentType)
+  if (blob.size > maxBytes) {
+    return {
+      status: "failed",
+      filename: source.filename,
+      downloadUrl: source.url,
+      reason: describeImageTooLarge(contentType)
     }
   }
   const filename = uploadFilename(source, downloaded, contentType)
@@ -497,7 +564,7 @@ async function uploadOne(
       filename: attachment.filename,
       downloadUrl: attachment.downloadUrl,
       reason: attachment.isImage
-        ? "图片格式 ciki 不收（只收 png/jpg/gif/webp）"
+        ? "图片格式 ciki 不收（只收 png/jpg/gif/webp/svg）"
         : "不是图片附件，不转存"
     }
   }
@@ -581,7 +648,9 @@ async function uploadByAddress(
  * 否则别页与本页同名的 banner.png、或同名的 drawio 图会命中彼此的缓存。
  */
 export function cacheKeyFor(ref: ImageRef): string {
+  if (ref.inlineData) return ""
   if (ref.kind === "external") return ref.url ? `url:${ref.url}` : ""
+  if (ref.kind === "attachment" && ref.url) return `url:${ref.url}`
   const filename = ref.filename.trim().toLowerCase()
   if (!filename) return ""
   if (ref.kind === "drawio") return `drawio:${filename}`
@@ -612,10 +681,10 @@ async function pipelineAttachmentRef(
 ): Promise<ImageOutcome> {
   const attachment = matchAttachment(context.attachments, ref)
   if (attachment) return uploadOne(context, attachment)
-  const guess = attachmentDownloadGuess(context, ref)
-  if (guess) {
+  const address = ref.url?.trim() || attachmentDownloadGuess(context, ref)
+  if (address) {
     return uploadByAddress(context, {
-      url: guess,
+      url: address,
       filename: ref.filename,
       index: ref.index
     })
@@ -627,6 +696,42 @@ async function pipelineAttachmentRef(
       ref.kind === "drawio"
         ? "drawio 图没有配套的附件"
         : "附件清单里没有这个文件"
+  }
+}
+
+async function uploadInlineRef(
+  context: ImportContext,
+  ref: ImageRef
+): Promise<ImageOutcome> {
+  const inline = ref.inlineData
+  if (!inline) {
+    return {
+      status: "failed",
+      filename: ref.filename,
+      reason: "内联图片数据为空"
+    }
+  }
+  const source: ImageSource = {
+    url: "",
+    filename: ref.filename,
+    index: ref.index,
+    mediaType: inline.contentType
+  }
+  try {
+    return await uploadBlobOne(context, source, {
+      dataUrl: inline.dataUrl,
+      contentType: inline.contentType,
+      filename: ref.filename,
+      byteLength: inline.byteLength
+    })
+  } catch (error) {
+    const value = toImportError(error)
+    if (value.stop) throw value
+    return {
+      status: "failed",
+      filename: ref.filename,
+      reason: describeImportError(error)
+    }
   }
 }
 
@@ -651,9 +756,10 @@ async function runImagePipeline(
       outcomes.set(ref.index, cached)
       continue
     }
-    // 站外图与附件走同一条「下载 → 上传 → 回填」链路；分类只影响下载通道
-    const outcome =
-      ref.kind === "external"
+    // 站外图、附件与内联 SVG 走同一条「取字节 → 上传 → 回填」链路；分类只影响取字节通道
+    const outcome = ref.inlineData
+      ? await uploadInlineRef(context, ref)
+      : ref.kind === "external"
         ? await uploadByAddress(context, {
             url: ref.url ?? "",
             filename: ref.filename,
@@ -675,10 +781,13 @@ export async function executeImport(
   const outcomes = await runImagePipeline(context, onProgress)
 
   onProgress({ step: "转换正文" })
-  const rendered = renderStorage(context.prepared, outcomes, {
-    base: context.base,
-    attachmentUrls: context.attachments.downloadUrls
-  })
+  const rendered =
+    context.prepared.mode === "dom"
+      ? renderDom(context.prepared.dom, outcomes)
+      : renderStorage(context.prepared.storage, outcomes, {
+          base: context.base,
+          attachmentUrls: context.attachments.downloadUrls
+        })
   const cleaned = applyColWidthsFromColgroup(cleanConfluenceHtml(rendered.html))
   const contentJson = JSON.stringify(htmlToTiptapDoc(cleaned))
   const bytes = new TextEncoder().encode(contentJson).length
@@ -720,7 +829,12 @@ export async function executeImport(
   }>({ type: "queue:stats" })
   const queue = summarizeQueue(
     statsReply.ok
-      ? statsReply.data.snapshot
+      ? {
+          ...statsReply.data.snapshot,
+          records: statsReply.data.snapshot.records.filter(
+            (record) => record.startedAt >= context.startedAt
+          )
+        }
       : { lastStartedAt: null, records: [] }
   )
 

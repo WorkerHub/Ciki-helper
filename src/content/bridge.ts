@@ -57,27 +57,30 @@ export function createBridge(deps: BridgeDeps): Bridge {
     deps.postToPage(BRIDGE_EVENTS.pluginHello, null)
   }
 
-  const captureOne = async (raw: string, refresh = false) => {
-    if (stopped) return
+  const captureOne = async (
+    raw: string,
+    refresh = false
+  ): Promise<{ stopBatch: boolean }> => {
+    if (stopped) return { stopBatch: true }
     const src = raw.trim()
-    if (!src) return
+    if (!src) return { stopBatch: false }
     // capture 是用户点「重试自动转存」发起的：必须真的再打一次 Confluence，
     // 不能被上一次（可能已经失败或过期的）结果糊弄过去。
     if (refresh) captured.delete(src)
     const cached = captured.get(src)
     if (cached) {
       deps.postToPage(BRIDGE_EVENTS.captured, { src, ...cached })
-      return
+      return { stopBatch: false }
     }
     if (!deps.isAllowedSrc(src)) {
       deps.onFailure("这张图不在已配置的源站上，插件不会用登录态去取", src)
-      return
+      return { stopBatch: false }
     }
     const reply = await deps.fetchBytes(src)
-    if (stopped) return
+    if (stopped) return { stopBatch: true }
     if (!reply.ok) {
       deps.onFailure(reply.message, src)
-      return
+      return { stopBatch: Boolean(reply.stop) }
     }
     const payload: BridgeBytes = {
       dataUrl: reply.data.dataUrl,
@@ -87,12 +90,14 @@ export function createBridge(deps: BridgeDeps): Bridge {
     captured.set(src, payload)
     deps.postToPage(BRIDGE_EVENTS.captured, { src, ...payload })
     deps.onSuccess?.(src)
+    return { stopBatch: false }
   }
 
   const handleHello = async (sources: unknown) => {
     for (const src of readSources(sources)) {
       if (stopped) return
-      await captureOne(src)
+      const { stopBatch } = await captureOne(src)
+      if (stopBatch) return
     }
   }
 

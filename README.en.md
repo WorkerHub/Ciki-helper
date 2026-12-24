@@ -74,6 +74,9 @@ Click the extension icon → "Settings" (设置), fill in the three fields, then
 - **Import token** (导入令牌): generate it on the Ciki settings page and paste it here. The
   plaintext token stays on this machine (`chrome.storage.local`); it is not synced with your
   account and is not written to logs.
+- **Source read mode** (源站正文读取方式): defaults to "Page DOM" (reads the body directly from the
+  currently open tab without calling source `/rest/api/*` endpoints; images are still downloaded from
+  their original URLs). You can switch back to "REST API" in Settings if needed.
 
 When you save, the browser asks for permission for each of these two domains. The extension has no
 persistent access to all sites and does not read cookies: requests carry only the current browser
@@ -90,7 +93,7 @@ not asked again.
 ## Usage
 
 - **Full-page clipping**: open the source content page you want to clip (keep it logged in) → click
-  "剪藏到 Ciki" (Clip to Ciki) next to the title (if no title is found, the button is in the
+  the "Ciki" button next to the title (if no title is found, the button is in the
   top-right corner; you can also click the extension icon and then "剪藏到 Ciki"). In the window,
   check the title, choose the space and parent page (the parent list follows the space), choose
   update / save as new / cancel when a page with the same title exists, then click "开始剪藏"

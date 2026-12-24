@@ -62,6 +62,10 @@ export function Popup() {
     ok: BridgeStatus | null
     error: BridgeStatus | null
   }>({ ok: null, error: null })
+  const [missingBridgeOrigin, setMissingBridgeOrigin] = useState<{
+    pattern: string
+    host: string
+  } | null>(null)
   const [message, setMessage] = useState("")
   const [busy, setBusy] = useState(false)
 
@@ -82,7 +86,29 @@ export function Popup() {
       ? await chrome.permissions.contains({ origins: [cikiPattern] })
       : false
     setGranted(Boolean(hasConfluence && hasCiki))
-    setBridge(await loadBridgeStatus())
+    const latestBridge = await loadBridgeStatus()
+    setBridge(latestBridge)
+    const failedSrc = latestBridge.error?.src || ""
+    const failedPattern = permissionPattern(failedSrc)
+    if (failedPattern) {
+      const hasFailedOrigin = await chrome.permissions.contains({
+        origins: [failedPattern]
+      })
+      if (!hasFailedOrigin) {
+        try {
+          setMissingBridgeOrigin({
+            pattern: failedPattern,
+            host: new URL(failedSrc).host
+          })
+        } catch {
+          setMissingBridgeOrigin(null)
+        }
+      } else {
+        setMissingBridgeOrigin(null)
+      }
+    } else {
+      setMissingBridgeOrigin(null)
+    }
   }, [])
 
   useEffect(() => {
@@ -114,6 +140,24 @@ export function Popup() {
       setMessage(error instanceof Error ? error.message : String(error))
     } finally {
       setBusy(false)
+    }
+  }
+
+  const grantBridgeOrigin = async () => {
+    if (!missingBridgeOrigin) return
+    try {
+      const approved = await chrome.permissions.request({
+        origins: [missingBridgeOrigin.pattern]
+      })
+      if (approved) {
+        const host = missingBridgeOrigin.host
+        setMissingBridgeOrigin(null)
+        setMessage(`已授权 ${host}，回到 ciki 编辑页点「重试自动转存」即可`)
+      } else {
+        setMessage(`未授权 ${missingBridgeOrigin.host}，无法代为补抓该域名图片`)
+      }
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error))
     }
   }
 
@@ -164,7 +208,7 @@ export function Popup() {
           label="当前标签页"
           detail={
             onConfluencePage
-              ? "这是源站的文档页，可以剪藏"
+              ? "属于已配置的源站，打开文档页后可剪藏"
               : "不是已配置的源站页面"
           }
         />
@@ -181,8 +225,17 @@ export function Popup() {
       </div>
 
       {bridge.error && !bridge.ok ? (
-        <div className="mt-3 rounded-md border border-amber-400/60 bg-amber-50 px-2 py-1.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-100">
-          补抓最近一次没成功：{bridge.error.message}
+        <div className="mt-3 space-y-2 rounded-md border border-amber-400/60 bg-amber-50 px-2 py-1.5 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-100">
+          <div>补抓最近一次没成功：{bridge.error.message}</div>
+          {missingBridgeOrigin ? (
+            <Button
+              size="xs"
+              variant="outline"
+              onClick={() => void grantBridgeOrigin()}
+            >
+              授权读取 {missingBridgeOrigin.host}
+            </Button>
+          ) : null}
         </div>
       ) : bridge.ok ? (
         <div className="mt-3 flex items-center gap-1 text-xs text-muted-foreground">

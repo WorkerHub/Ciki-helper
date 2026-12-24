@@ -18,6 +18,7 @@ import { ImportError } from "@/shared/errors"
 
 export const MIN_GAP_MS = 100
 export const MAX_GAP_MS = 300
+export const CONFLUENCE_TIMEOUT_MS = 30_000
 const MAX_RECORDS = 200
 
 export interface QueueRecord {
@@ -46,9 +47,15 @@ export class ConfluenceQueue {
   private lastStartedAt = 0
   private records: QueueRecord[] = []
   private readonly deps: QueueDeps
+  private readonly timeoutMs: number
 
-  constructor(deps: QueueDeps, snapshot?: QueueSnapshot | null) {
+  constructor(
+    deps: QueueDeps,
+    snapshot?: QueueSnapshot | null,
+    timeoutMs = CONFLUENCE_TIMEOUT_MS
+  ) {
     this.deps = deps
+    this.timeoutMs = timeoutMs
     if (snapshot && snapshot.lastStartedAt !== null) {
       this.started = true
       this.lastStartedAt = snapshot.lastStartedAt
@@ -97,9 +104,17 @@ export class ConfluenceQueue {
       response = await this.deps.fetch(url, {
         credentials: "include",
         redirect: "manual",
+        signal: init.signal ?? AbortSignal.timeout(this.timeoutMs),
         ...init
       })
     } catch (error) {
+      const name = error instanceof Error ? error.name : ""
+      if (name === "TimeoutError" || name === "AbortError") {
+        throw new ImportError(
+          "NETWORK",
+          `请求源站超时（${Math.round(this.timeoutMs / 1000)} 秒没有响应）`
+        )
+      }
       const message = error instanceof Error ? error.message : String(error)
       throw new ImportError("NETWORK", message)
     }

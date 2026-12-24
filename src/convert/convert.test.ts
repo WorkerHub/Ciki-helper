@@ -338,6 +338,34 @@ describe("宏与链接", () => {
     ])
     expect(JSON.stringify(doc)).toContain("部署 Runbook")
   })
+
+  it("excerpt 宏正文保留，不归为导航宏丢弃", () => {
+    const { doc, rendered } = convert(
+      `<ac:structured-macro ac:name="excerpt"><ac:rich-text-body><p>这是本页核心摘要。</p></ac:rich-text-body></ac:structured-macro>`
+    )
+    expect(rendered.droppedMacros).toEqual([])
+    expect(rendered.unknownMacros).toEqual([])
+    expect(JSON.stringify(doc)).toContain("这是本页核心摘要。")
+  })
+
+  it("被丢弃导航宏里的图片不进入下载队列", () => {
+    const { prepared } = convert(
+      `<ac:structured-macro ac:name="children"><ac:rich-text-body><ac:image><ri:attachment ri:filename="hidden.png" /></ac:image></ac:rich-text-body></ac:structured-macro><p><ac:image><ri:attachment ri:filename="visible.png" /></ac:image></p>`
+    )
+    expect(prepared.refs.map((ref) => ref.filename)).toEqual(["visible.png"])
+  })
+
+  it("带空格的 /display/ 链接用 + 编码，同空间省略 space-key 时保留标题文本", () => {
+    const { doc } = convert(
+      `<p><ac:link><ri:page ri:space-key="ENG" ri:content-title="Deploy Guide" /></ac:link> 与 <ac:link><ri:page ri:content-title="同空间参考页" /></ac:link></p>`
+    )
+    const json = JSON.stringify(doc)
+    expect(json).toContain(
+      "https://wiki.example.com/wiki/display/ENG/Deploy+Guide"
+    )
+    expect(json).not.toContain("Deploy%2BGuide")
+    expect(json).toContain("同空间参考页")
+  })
 })
 
 describe("边角", () => {

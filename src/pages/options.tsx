@@ -8,12 +8,20 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue
+} from "@/components/ui/select"
 import { describeImportError } from "@/shared/errors"
 import { sendMessage } from "@/shared/messages"
 import {
   EMPTY_SETTINGS,
   loadSettings,
   normalizeHttpUrl,
+  normalizeReadMode,
   notifySettingsChanged,
   permissionPattern,
   type Settings,
@@ -76,11 +84,23 @@ export function Options() {
       })
       return null
     }
-    const saved = await saveSettings({
+    const previous = await loadSettings()
+    const patch: Partial<Settings> = {
       confluenceUrl: confluence,
       cikiUrl: ciki,
-      importToken: form.importToken.trim()
-    })
+      importToken: form.importToken.trim(),
+      sourceReadMode: normalizeReadMode(form.sourceReadMode)
+    }
+    if (previous.confluenceUrl !== confluence) {
+      patch.confluenceBase = ""
+    }
+    if (previous.cikiUrl !== ciki) {
+      patch.defaultSpaceId = ""
+      patch.defaultSpaceName = ""
+      patch.defaultParentId = null
+      patch.defaultParentTitle = ""
+    }
+    const saved = await saveSettings(patch)
     setForm(saved)
     await notifySettingsChanged()
     return saved
@@ -103,18 +123,20 @@ export function Options() {
     try {
       const saved = await persist()
       if (!saved) return
-      const confluence = await sendMessage<{ json: unknown }>({
-        type: "confluence:json",
-        url: `${saved.confluenceUrl}/rest/api/content?limit=1`
-      })
-      if (!confluence.ok) {
-        setStatus({
-          tone: "error",
-          text: `源站：${confluence.message}${
-            confluence.hint ? `（${confluence.hint}）` : ""
-          }`
+      if (saved.sourceReadMode === "rest") {
+        const confluence = await sendMessage<{ json: unknown }>({
+          type: "confluence:json",
+          url: `${saved.confluenceUrl}/rest/api/content?limit=1`
         })
-        return
+        if (!confluence.ok) {
+          setStatus({
+            tone: "error",
+            text: `源站：${confluence.message}${
+              confluence.hint ? `（${confluence.hint}）` : ""
+            }`
+          })
+          return
+        }
       }
       let spaceCount = 0
       try {
@@ -139,7 +161,10 @@ export function Options() {
       }
       setStatus({
         tone: "ok",
-        text: `都通了：源站只读接口 200，ciki 读到 ${spaceCount} 个可写空间`
+        text:
+          saved.sourceReadMode === "rest"
+            ? `都通了：源站 REST 接口 200，ciki 读到 ${spaceCount} 个可写空间`
+            : `已连通：ciki 读到 ${spaceCount} 个可写空间；源站采用页面 DOM 读取（不请求 REST API）`
       })
     } catch (error) {
       setStatus({ tone: "error", text: describeImportError(error) })
@@ -220,6 +245,33 @@ export function Options() {
             <p className="text-xs text-muted-foreground">
               只存在本机浏览器（chrome.storage.local），不会随同步上传；令牌等同你本人的导入权限，
               泄了就回 ciki 重置。
+            </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label>源站正文读取方式</Label>
+            <Select
+              value={form.sourceReadMode}
+              onValueChange={(value) =>
+                update({ sourceReadMode: normalizeReadMode(value) })
+              }
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="dom">
+                  页面 DOM 读取（默认，不请求源站 REST API）
+                </SelectItem>
+                <SelectItem value="rest">
+                  REST API 读取（/rest/api/content）
+                </SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              页面 DOM
+              读取直接从当前已打开页面提取正文，只按图片原址下载附件原图；
+              如需按 storage 源码读取，可切回 REST API。
             </p>
           </div>
 

@@ -4,9 +4,11 @@ import {
   EMPTY_SETTINGS,
   isConfigured,
   isSameOrigin,
+  matchesBaseUrl,
   normalizeHttpUrl,
   originOf,
   permissionPattern,
+  resolveSiteRoles,
   type Settings
 } from "./settings"
 
@@ -28,6 +30,9 @@ describe("地址规范化", () => {
     expect(normalizeHttpUrl("https://wiki.example.com/wiki#section")).toBe(
       "https://wiki.example.com/wiki"
     )
+    expect(
+      normalizeHttpUrl("https://wiki.example.com/wiki/?from=bookmark#top")
+    ).toBe("https://wiki.example.com/wiki")
   })
 
   it("只收 http(s)", () => {
@@ -125,5 +130,49 @@ describe("配置完整性", () => {
 
   it("默认配置里没有任何域名", () => {
     expect(JSON.stringify(EMPTY_SETTINGS)).not.toMatch(/https?:\/\//)
+  })
+})
+
+describe("站点角色分流（含同源反代部署）", () => {
+  it("不同源时按 origin 各自挂载", () => {
+    expect(
+      resolveSiteRoles("https://wiki.example.com/pages/1", settings)
+    ).toEqual({ confluence: true, ciki: false })
+    expect(resolveSiteRoles("http://ciki.example.com/p/1", settings)).toEqual({
+      confluence: false,
+      ciki: true
+    })
+  })
+
+  it("同源不同路径前缀时互不遮挡，补抓桥可以正常挂载", () => {
+    const shared = {
+      confluenceUrl: "https://intranet.example.com/wiki",
+      cikiUrl: "https://intranet.example.com/ciki"
+    }
+    expect(
+      resolveSiteRoles("https://intranet.example.com/wiki/pages/1", shared)
+    ).toEqual({ confluence: true, ciki: false })
+    expect(
+      resolveSiteRoles("https://intranet.example.com/ciki/p/1", shared)
+    ).toEqual({ confluence: false, ciki: true })
+    expect(
+      matchesBaseUrl(
+        "https://intranet.example.com/wiki2/a",
+        shared.confluenceUrl
+      )
+    ).toBe(false)
+  })
+
+  it("同源嵌套路径时按最长前缀优先匹配", () => {
+    const nested = {
+      confluenceUrl: "https://intranet.example.com/wiki",
+      cikiUrl: "https://intranet.example.com"
+    }
+    expect(
+      resolveSiteRoles("https://intranet.example.com/wiki/pages/1", nested)
+    ).toEqual({ confluence: true, ciki: false })
+    expect(
+      resolveSiteRoles("https://intranet.example.com/p/1", nested)
+    ).toEqual({ confluence: false, ciki: true })
   })
 })

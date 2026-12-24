@@ -43,6 +43,8 @@ export function drawioCandidates(name: string): string[] {
     trimmed,
     `${trimmed}.png`,
     `${trimmed}.drawio.png`,
+    `${trimmed}.svg`,
+    `${trimmed}.drawio.svg`,
     `${trimmed}.drawio`
   ]
 }

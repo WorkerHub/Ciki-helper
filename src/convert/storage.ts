@@ -20,15 +20,23 @@ import { safeExternalUrl } from "./media"
 
 export type ImageRefKind = "attachment" | "external" | "drawio"
 
+export interface InlineImageData {
+  dataUrl: string
+  contentType: string
+  byteLength: number
+}
+
 export interface ImageRef {
   index: number
   kind: ImageRefKind
   /** 附件文件名 / drawio 图名 / 外链地址的最后一段。 */
   filename: string
-  /** 仅 external：原始图片地址。 */
+  /** 仅 external 或 DOM 模式已知下载地址的 attachment：原始图片地址。 */
   url?: string
   /** 仅 attachment：`ri:attachment` 里 `<ri:page>` 指到的页面（引用别页附件时才有）。 */
   pageId?: string
+  /** 仅 DOM 模式内联图（如独立 <svg> 图表或 data:image/svg+xml）：直接上传无需再下载。 */
+  inlineData?: InlineImageData
   alt: string
 }
 
@@ -84,7 +92,6 @@ const NAV_MACROS = new Set([
   "contentbylabel",
   "include",
   "excerpt-include",
-  "excerpt",
   "contributors",
   "labels-list"
 ])
@@ -342,51 +349,66 @@ export function parseStorage(storage: string): PreparedStorage {
     element.setAttribute("data-ciki-img-ref", String(index))
   }
 
-  for (const element of Array.from(root.querySelectorAll("*"))) {
-    const tag = tagOf(element)
-    if (tag === "ac:image") {
-      const attachment = childByTag(element, "ri:attachment")
-      const external = childByTag(element, "ri:url")
-      const alt = (
-        element.getAttribute("ac:alt") ||
-        element.getAttribute("ac:title") ||
-        attachment?.getAttribute("ri:filename") ||
-        ""
-      ).trim()
-      if (attachment) {
-        const filename = attachment.getAttribute("ri:filename") || ""
-        // 引用别页附件时 ri:attachment 里会带 `<ri:page ri:content-id>`：
-        // 附件清单是按本页查的，匹配落空后要靠这个 id 合成下载地址。
-        const page = childByTag(attachment, "ri:page")
-        const pageId = page?.getAttribute("ri:content-id") || undefined
-        annotate(element, { kind: "attachment", filename, alt, pageId })
-      } else if (external) {
-        const url = external.getAttribute("ri:value") || ""
-        annotate(element, {
-          kind: "external",
-          filename: baseName(url),
-          url,
-          alt
-        })
-      } else {
-        annotate(element, { kind: "attachment", filename: "", alt })
-      }
-      continue
-    }
-    if (tag === "ac:structured-macro") {
-      if ((element.getAttribute("ac:name") || "").toLowerCase() !== "drawio")
+  // 按渲染可见子树收集图片引用：跳过会被丢弃的标签与导航宏，
+  // 避免不会落进正文的图片仍被下载、上传到图床并计入完成报告。
+  const collectRefs = (parent: Element): void => {
+    for (const element of Array.from(parent.children)) {
+      const tag = tagOf(element)
+      if (DROP_TAGS.has(tag) || tag === "ac:parameter" || tag === "ac:macro") {
         continue
-      const name =
-        paramValue(element, "diagramname", blocks) ||
-        paramValue(element, "title", blocks) ||
-        paramValue(element, "diagramdisplayname", blocks)
-      annotate(element, {
-        kind: "drawio",
-        filename: name,
-        alt: name
-      })
+      }
+      if (tag === "ac:image") {
+        const attachment = childByTag(element, "ri:attachment")
+        const external = childByTag(element, "ri:url")
+        const alt = (
+          element.getAttribute("ac:alt") ||
+          element.getAttribute("ac:title") ||
+          attachment?.getAttribute("ri:filename") ||
+          ""
+        ).trim()
+        if (attachment) {
+          const filename = attachment.getAttribute("ri:filename") || ""
+          // 引用别页附件时 ri:attachment 里会带 `<ri:page ri:content-id>`：
+          // 附件清单是按本页查的，匹配落空后要靠这个 id 合成下载地址。
+          const page = childByTag(attachment, "ri:page")
+          const pageId = page?.getAttribute("ri:content-id") || undefined
+          annotate(element, { kind: "attachment", filename, alt, pageId })
+        } else if (external) {
+          const url = external.getAttribute("ri:value") || ""
+          annotate(element, {
+            kind: "external",
+            filename: baseName(url),
+            url,
+            alt
+          })
+        } else {
+          annotate(element, { kind: "attachment", filename: "", alt })
+        }
+        continue
+      }
+      if (tag === "ac:structured-macro") {
+        const name = (element.getAttribute("ac:name") || "").toLowerCase()
+        if (NAV_MACROS.has(name) || name === "code" || name === "status") {
+          continue
+        }
+        if (name === "drawio") {
+          const diagramName =
+            paramValue(element, "diagramname", blocks) ||
+            paramValue(element, "title", blocks) ||
+            paramValue(element, "diagramdisplayname", blocks)
+          annotate(element, {
+            kind: "drawio",
+            filename: diagramName,
+            alt: diagramName
+          })
+          continue
+        }
+      }
+      collectRefs(element)
     }
   }
+
+  collectRefs(root)
 
   // 文档要跟着返回：后续渲染在同一个 Document 里建节点
   return { doc, root, refs, blocks }
@@ -511,17 +533,25 @@ function renderLink(
     const id = page.getAttribute("ri:content-id") || ""
     const contentTitle = page.getAttribute("ri:content-title") || ""
     const space = page.getAttribute("ri:space-key") || ""
+    if (contentTitle) title = contentTitle
     if (id) {
       href = `${context.options.base}/pages/viewpage.action?pageId=${encodeURIComponent(id)}`
-      title = contentTitle
     } else if (contentTitle && space) {
-      href = `${context.options.base}/display/${encodeURIComponent(space)}/${encodeURIComponent(contentTitle.replace(/ /g, "+"))}`
-      title = contentTitle
+      // 先编码再把 %20 转成 +，避免把空格替换成 + 后被编码成 %2B 导致 404
+      href = `${context.options.base}/display/${encodeURIComponent(space)}/${encodeURIComponent(contentTitle).replace(/%20/g, "+")}`
     }
   }
   if (attachment) {
     const filename = attachment.getAttribute("ri:filename") || ""
-    const downloadUrl = context.options.attachmentUrls?.[filename] || ""
+    const attachmentUrls = context.options.attachmentUrls
+    const downloadUrl =
+      attachmentUrls?.[filename] ||
+      (attachmentUrls
+        ? Object.entries(attachmentUrls).find(
+            ([key]) => key.toLowerCase() === filename.toLowerCase()
+          )?.[1]
+        : "") ||
+      ""
     if (downloadUrl) {
       href = downloadUrl
       context.attachmentLinks.push({ filename, url: downloadUrl })
@@ -604,6 +634,11 @@ function renderMacro(
         head.appendChild(strong)
         out.appendChild(head)
       }
+      renderBodyBlocks(richTextBody(element), out, context)
+      return
+    }
+    case "excerpt": {
+      // excerpt 宏里是本页真实摘要/正文（excerpt-include 才是外部引用），保留正文而不是整块丢弃。
       renderBodyBlocks(richTextBody(element), out, context)
       return
     }

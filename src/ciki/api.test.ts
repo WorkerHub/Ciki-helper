@@ -292,4 +292,93 @@ describe("导入接口的空间参数（契约：space_id）", () => {
       title: "ciki 还没有空间接口"
     })
   })
+
+  it("ciki 网络异常 / 限流 / 500 报错标题明确归属 ciki，不误导为源站", async () => {
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("Failed to fetch")
+    })
+    await expect(new ImportApi(CIKI, "t").spaces()).rejects.toMatchObject({
+      code: "NETWORK",
+      title: "连不上 ciki"
+    })
+
+    stubFetch(() => jsonResponse({ error: "Too many requests" }, 429))
+    await expect(new ImportApi(CIKI, "t").spaces()).rejects.toMatchObject({
+      code: "RATE_LIMITED",
+      title: "ciki 正在限流"
+    })
+
+    stubFetch(() => jsonResponse({ error: "Internal error" }, 500))
+    await expect(new ImportApi(CIKI, "t").spaces()).rejects.toMatchObject({
+      code: "HTTP",
+      status: 500,
+      title: "ciki 接口返回异常"
+    })
+  })
+
+  it("upload() 按 multipart 字段名 file 上传 SVG 并保留文件名与 MIME", async () => {
+    const calls = stubFetch(() =>
+      jsonResponse(
+        {
+          key: "imports/0f3c1a2b-4d5e-4f60-8a9b-0c1d2e3f4a5b.svg",
+          url: "/api/files/imports/0f3c1a2b-4d5e-4f60-8a9b-0c1d2e3f4a5b.svg",
+          contentType: "image/svg+xml",
+          size: 6
+        },
+        201
+      )
+    )
+    const uploaded = await new ImportApi(CIKI, "t").upload(
+      new Blob(["<svg/>"], { type: "image/svg+xml" }),
+      "arch.svg"
+    )
+    expect(uploaded.url).toBe(
+      "/api/files/imports/0f3c1a2b-4d5e-4f60-8a9b-0c1d2e3f4a5b.svg"
+    )
+    const body = calls[0].init?.body
+    expect(body).toBeInstanceOf(FormData)
+    const file = (body as FormData).get("file") as File
+    expect(file.name).toBe("arch.svg")
+    expect(file.type).toBe("image/svg+xml")
+  })
+
+  it("上传超限返回 413 FILE_TOO_LARGE 时给出可读的体积上限提示", async () => {
+    stubFetch(() =>
+      jsonResponse(
+        {
+          error: "SVG exceeds 2MB",
+          code: "FILE_TOO_LARGE",
+          limitBytes: 2_097_152
+        },
+        413
+      )
+    )
+    await expect(
+      new ImportApi(CIKI, "t").upload(
+        new Blob(["<svg/>"], { type: "image/svg+xml" }),
+        "huge.svg"
+      )
+    ).rejects.toMatchObject({
+      code: "PAYLOAD_TOO_LARGE",
+      status: 413,
+      title: "文件超出 ciki 大小上限",
+      message: "SVG exceeds 2MB"
+    })
+  })
+
+  it("ciki 请求超时会中止并报超时错误", async () => {
+    vi.stubGlobal(
+      "fetch",
+      (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () =>
+            reject(init.signal?.reason)
+          )
+        })
+    )
+    await expect(new ImportApi(CIKI, "t", 20).spaces()).rejects.toMatchObject({
+      code: "NETWORK",
+      title: "请求 ciki 超时"
+    })
+  })
 })

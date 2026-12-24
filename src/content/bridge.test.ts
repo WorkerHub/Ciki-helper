@@ -131,6 +131,53 @@ describe("补抓事件桥（插件侧）", () => {
     expect(posts.filter((post) => post.kind === "captured")).toHaveLength(1)
   })
 
+  it("历史未转存的 SVG 图在 hello 自动补抓与 capture 手动重试下均回传 base64 dataUrl", async () => {
+    const svgSrc = "https://wiki.example.com/download/attachments/1/flow.svg"
+    const { bridge, posts, calls } = harness({
+      fetchBytes: async (src) => {
+        calls.push(src)
+        return {
+          ok: true,
+          data: {
+            dataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
+            contentType: "image/svg+xml",
+            filename: "flow.svg"
+          }
+        }
+      }
+    })
+    await bridge.handleHello([svgSrc])
+    await bridge.handleCapture(svgSrc)
+    expect(calls).toEqual([svgSrc, svgSrc])
+    const captured = posts.filter((post) => post.kind === "captured")
+    expect(captured).toHaveLength(2)
+    expect(captured[0].detail).toEqual({
+      src: svgSrc,
+      dataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
+      contentType: "image/svg+xml",
+      filename: "flow.svg"
+    })
+  })
+
+  it("hello 遇到 429 / 登录失效（stop=true）立刻停止本批剩余请求", async () => {
+    let calls = 0
+    const { bridge, failures } = harness({
+      fetchBytes: async () => {
+        calls += 1
+        return {
+          ok: false,
+          code: "RATE_LIMITED",
+          message: "源站返回 429",
+          hint: "",
+          stop: true
+        }
+      }
+    })
+    await bridge.handleHello([`${ALLOWED}?v=1`, `${ALLOWED}?v=2`])
+    expect(calls).toBe(1)
+    expect(failures).toHaveLength(1)
+  })
+
   it("stop 之后不再处理任何请求", async () => {
     const { bridge, posts, calls } = harness()
     bridge.stop()

@@ -67,6 +67,14 @@ export function Confirm() {
   const contextRef = useRef<ImportContext | null>(null)
   const runIdRef = useRef("")
   const checkTimer = useRef<number | null>(null)
+  const checkSeq = useRef(0)
+  const conflictExistsRef = useRef(false)
+
+  useEffect(() => {
+    return () => {
+      if (checkTimer.current) window.clearTimeout(checkTimer.current)
+    }
+  }, [])
 
   useEffect(() => {
     const load = async () => {
@@ -93,6 +101,7 @@ export function Confirm() {
         setSpaceId(prepared.confirm.defaultSpaceId)
         setParents(prepared.confirm.parents)
         setParentId(prepared.confirm.defaultParentId)
+        conflictExistsRef.current = prepared.confirm.conflict.exists
         setConflictExists(prepared.confirm.conflict.exists)
         setConflict(prepared.confirm.conflict.exists ? "update" : "create_copy")
         setPhase("form")
@@ -109,17 +118,21 @@ export function Confirm() {
       const context = contextRef.current
       if (!context) return
       if (checkTimer.current) window.clearTimeout(checkTimer.current)
+      const seq = ++checkSeq.current
       checkTimer.current = window.setTimeout(() => {
+        checkTimer.current = null
         void checkConflict(context, nextSpace, nextTitle.trim(), nextParent)
           .then((value) => {
+            if (seq !== checkSeq.current) return
+            const hadConflict = conflictExistsRef.current
+            conflictExistsRef.current = value.exists
             setConflictExists(value.exists)
-            setConflict((current) =>
-              value.exists
-                ? current === "cancel"
-                  ? "cancel"
-                  : "update"
-                : "create_copy"
-            )
+            setConflict((current) => {
+              if (!value.exists) return "create_copy"
+              if (current === "cancel") return "cancel"
+              if (hadConflict && current === "create_copy") return "create_copy"
+              return "update"
+            })
           })
           .catch(() => {
             // 查冲突失败不拦人：建页时服务端还会再判一次
@@ -137,6 +150,11 @@ export function Confirm() {
     const context = contextRef.current
     if (!context || switching || next === spaceId) return
     const previous = spaceId
+    if (checkTimer.current) {
+      window.clearTimeout(checkTimer.current)
+      checkTimer.current = null
+    }
+    checkSeq.current += 1
     setSwitching(true)
     setSpaceFailure(null)
     try {
@@ -156,6 +174,11 @@ export function Confirm() {
   const start = async () => {
     const context = contextRef.current
     if (!context || !title.trim() || !spaceId) return
+    if (checkTimer.current) {
+      window.clearTimeout(checkTimer.current)
+      checkTimer.current = null
+    }
+    checkSeq.current += 1
     // 站外图的域名权限只能从用户手势里申请：它必须是这个点击后的第一个 await，
     // 中间不能插别的异步调用（与设置页 persist() 同一个写法）。
     const patterns = confirm?.externalImages.patterns ?? []
@@ -216,8 +239,7 @@ export function Confirm() {
           <div className="space-y-4 p-4">
             {phase === "loading" ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                <Loader2 className="animate-spin" /> 正在读取正文、附件清单与
-                ciki 空间…
+                <Loader2 className="animate-spin" /> 正在读取正文与 ciki 空间…
               </div>
             ) : null}
 
