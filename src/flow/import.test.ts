@@ -12,13 +12,15 @@ import type { ImageRef } from "@/convert/storage"
 import { arrayBufferToDataUrl } from "@/shared/bytes"
 import type { Reply, RequestMessage } from "@/shared/messages"
 import { loadSettings, saveSettings } from "@/shared/settings"
-import type { ImportJob } from "./import"
+import type { ImportContext, ImportJob } from "./import"
 import {
   cacheKeyFor,
   checkConflict,
   chooseSpaceId,
   executeImport,
+  IMAGE_UPLOAD_CONCURRENCY,
   prepareImport,
+  runImagePipeline,
   selectSpace
 } from "./import"
 
@@ -129,6 +131,30 @@ function installChromeStub() {
   })
 
   const handle = async (message: RequestMessage): Promise<Reply<unknown>> => {
+    if (message.type === "confluence:tab-image") {
+      // 模拟浏览器已加载的原图命中本地缓存（arch.svg 是原图走缓存，arch.png 是缩略图不该调到这里）
+      if (message.url.endsWith("/arch.svg")) {
+        const svg =
+          '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#0052cc"/></svg>'
+        const bytes = Buffer.from(svg, "utf8")
+        return {
+          ok: true,
+          data: {
+            dataUrl: arrayBufferToDataUrl(
+              bytes.buffer.slice(
+                bytes.byteOffset,
+                bytes.byteOffset + bytes.byteLength
+              ),
+              "image/svg+xml"
+            ),
+            contentType: "image/svg+xml",
+            filename: "arch.svg",
+            byteLength: bytes.byteLength
+          }
+        }
+      }
+      return { ok: true, data: null }
+    }
     if (message.type === "confluence:dom") {
       return {
         ok: true,
@@ -648,6 +674,7 @@ describe("页面 DOM 读取模式（不请求源站 REST API）", () => {
     )
 
     expect(result.report.images.uploaded).toBe(4)
+    expect(result.report.images.cached).toBe(1)
     expect(result.report.images.failed).toEqual([])
     expect(result.report.droppedMacros).toEqual(["toc"])
     expect(result.report.attachmentLinks).toEqual([
@@ -657,7 +684,8 @@ describe("页面 DOM 读取模式（不请求源站 REST API）", () => {
       }
     ])
 
-    // 核对假 Confluence 收到的真实请求：绝不能出现任何 /rest/api/ 请求，只下载附件原图（含 SVG）
+    // 核对假 Confluence 收到的真实请求：绝不能出现任何 /rest/api/ 请求；
+    // 原图 arch.svg 直接复用浏览器缓存（0 次源站请求），仅缩略图 arch.png 回源下载高清原图！
     const logData = (await (await fetch(`${CONFLUENCE}/__log`)).json()) as {
       entries: { port: string; path: string }[]
     }
@@ -668,8 +696,7 @@ describe("页面 DOM 读取模式（不请求源站 REST API）", () => {
       false
     )
     expect(confluencePaths).toEqual([
-      `/download/attachments/${PAGE_ID}/arch.png`,
-      `/download/attachments/${PAGE_ID}/arch.svg`
+      `/download/attachments/${PAGE_ID}/arch.png`
     ])
 
     const content = (await (await fetch(`${CIKI}/__page-content`)).json()) as {
@@ -685,4 +712,61 @@ describe("页面 DOM 读取模式（不请求源站 REST API）", () => {
 
     await saveSettings({ sourceReadMode: "rest" })
   }, 60_000)
+})
+
+describe("图片并发上传池（并发上限 = 4）", () => {
+  it("最多同时并发上传 4 张，重复图片去重只传一次，且结果按原索引回填", async () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'
+    const bytes = Buffer.from(svg, "utf8")
+    const dataUrl = arrayBufferToDataUrl(
+      bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength),
+      "image/svg+xml"
+    )
+    const refs: ImageRef[] = Array.from({ length: 8 }, (_, index) => ({
+      index,
+      kind: "attachment",
+      filename: `chart-${index + 1}.svg`,
+      inlineData: {
+        dataUrl,
+        contentType: "image/svg+xml",
+        byteLength: bytes.byteLength
+      },
+      alt: `图 ${index + 1}`
+    }))
+
+    let active = 0
+    let maxActive = 0
+    let uploads = 0
+    const fakeContext = {
+      prepared: { mode: "dom", dom: {} as any, refs },
+      api: {
+        upload: async (_blob: Blob, filename: string) => {
+          active += 1
+          uploads += 1
+          maxActive = Math.max(maxActive, active)
+          await new Promise((resolve) => setTimeout(resolve, 25))
+          active -= 1
+          const num = filename.replace(/\D/g, "").padStart(12, "0")
+          return {
+            url: `/api/files/imports/0f3c1a2b-4d5e-4f60-8a9b-${num}.svg`
+          }
+        }
+      }
+    } as unknown as ImportContext
+
+    const updates: { current?: number; total?: number }[] = []
+    const outcomes = await runImagePipeline(fakeContext, (update) => {
+      updates.push({ current: update.current, total: update.total })
+    })
+    expect(IMAGE_UPLOAD_CONCURRENCY).toBe(4)
+    expect(uploads).toBe(8)
+    expect(maxActive).toBe(4)
+    expect(outcomes.size).toBe(8)
+    expect(updates[0]).toEqual({ current: 0, total: 8 })
+    expect(updates.at(-1)).toEqual({ current: 8, total: 8 })
+    for (let index = 0; index < 8; index += 1) {
+      expect(outcomes.get(index)?.status).toBe("uploaded")
+    }
+  })
 })

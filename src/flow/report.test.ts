@@ -42,4 +42,12 @@ describe("reportLines 的队列统计行", () => {
     expect(line).toBe("对源站的请求 0 次，最短间隔 —")
     expect(line).not.toContain("（")
   })
+
+  it("有复用浏览器缓存的图片时在图片统计行写明张数，且包含文章标题", () => {
+    const report = reportWith({ count: 1, minGapMs: null })
+    report.images.cached = 10
+    const lines = reportLines(report)
+    expect(lines[0]).toBe("文章标题：图集页（12 图）")
+    expect(lines).toContain("图片 12 张：转存 12 张（复用浏览器缓存 10 张）")
+  })
 })

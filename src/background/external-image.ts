@@ -105,7 +105,7 @@ export async function fetchExternalBytes(
     response = await doFetch(url, {
       credentials: "omit",
       redirect: "follow",
-      cache: "no-store",
+      cache: "default",
       ...(permitted ? {} : { mode: "cors" as const }),
       signal: AbortSignal.timeout(timeoutMs)
     })

@@ -255,6 +255,27 @@ async function captureTabDom(tabId: number): Promise<CapturedPageDom> {
   return reply.data
 }
 
+async function readTabCachedImage(
+  tabId: number,
+  url: string,
+  filename: string
+): Promise<FetchedBytes | null> {
+  const settings = await loadSettings()
+  if (
+    !settings.confluenceUrl ||
+    !isSameOrigin(url, settings.confluenceUrl) ||
+    url.includes("/download/thumbnails/")
+  ) {
+    return null
+  }
+  const reply = await sendToTab<FetchedBytes | null>(tabId, {
+    type: "page:read-cached-image",
+    url,
+    filename
+  })
+  return reply.ok ? reply.data : null
+}
+
 /** popup / 内容页兜底探测：在 MAIN world 里跑，才能读到页面挂载的 AJS.params。 */
 async function probeTab(tabId: number): Promise<PageProbe> {
   const [injection] = await chrome.scripting.executeScript({
@@ -373,6 +394,7 @@ export function assertMessageSender(
 
   switch (message.type) {
     case "confluence:dom":
+    case "confluence:tab-image":
     case "confluence:json":
     case "confluence:bytes":
     case "image:bytes":
@@ -434,6 +456,14 @@ chrome.runtime.onMessage.addListener(
           return ok(await prepareRun(message, sender))
         case "confluence:dom":
           return ok(await captureTabDom(message.tabId))
+        case "confluence:tab-image":
+          return ok(
+            await readTabCachedImage(
+              message.tabId,
+              message.url,
+              message.filename
+            )
+          )
         case "confluence:json":
           return ok(await fetchJson(message.url))
         case "confluence:bytes":

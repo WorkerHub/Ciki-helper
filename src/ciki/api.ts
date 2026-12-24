@@ -120,16 +120,64 @@ async function readJson(response: Response): Promise<unknown> {
 }
 
 export const CIKI_TIMEOUT_MS = 30_000
+export const MAX_UPLOAD_RETRIES = 3
+export const UPLOAD_BACKOFF_BASE_MS = 500
+const MAX_RETRY_AFTER_SEC = 30
+
+export interface ImportApiOptions {
+  timeoutMs?: number
+  maxUploadRetries?: number
+  backoffBaseMs?: number
+  sleep?: (ms: number) => Promise<void>
+}
+
+function parseRetryAfterSeconds(
+  body: Record<string, unknown>,
+  headerValue: string | null
+): number | undefined {
+  if (
+    typeof body.retryAfter === "number" &&
+    Number.isFinite(body.retryAfter) &&
+    body.retryAfter > 0
+  ) {
+    return body.retryAfter
+  }
+  if (typeof body.retryAfter === "string") {
+    const parsed = Number.parseFloat(body.retryAfter)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  if (headerValue) {
+    const parsed = Number.parseFloat(headerValue)
+    if (Number.isFinite(parsed) && parsed > 0) return parsed
+  }
+  return undefined
+}
 
 export class ImportApi {
   private readonly base: string
   private readonly token: string
   private readonly timeoutMs: number
+  private readonly maxUploadRetries: number
+  private readonly backoffBaseMs: number
+  private readonly sleep: (ms: number) => Promise<void>
 
-  constructor(baseUrl: string, token: string, timeoutMs = CIKI_TIMEOUT_MS) {
+  constructor(
+    baseUrl: string,
+    token: string,
+    timeoutOrOptions: number | ImportApiOptions = CIKI_TIMEOUT_MS
+  ) {
     this.base = baseUrl.replace(/\/+$/, "")
     this.token = token.trim()
-    this.timeoutMs = timeoutMs
+    const options =
+      typeof timeoutOrOptions === "number"
+        ? { timeoutMs: timeoutOrOptions }
+        : timeoutOrOptions
+    this.timeoutMs = options.timeoutMs ?? CIKI_TIMEOUT_MS
+    this.maxUploadRetries = options.maxUploadRetries ?? MAX_UPLOAD_RETRIES
+    this.backoffBaseMs = options.backoffBaseMs ?? UPLOAD_BACKOFF_BASE_MS
+    this.sleep =
+      options.sleep ??
+      ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
   }
 
   private async request(
@@ -195,10 +243,16 @@ export class ImportApi {
       })
     }
     if (response.status === 429) {
+      const body = asRecord(await readJson(response))
+      const retryAfter = parseRetryAfterSeconds(
+        body,
+        response.headers.get("retry-after")
+      )
       throw new ImportError("RATE_LIMITED", "ciki 返回 429", {
         title: "ciki 正在限流",
         hint: "ciki 返回了限流响应，请稍后再手动重试。",
-        status: 429
+        status: 429,
+        retryAfter
       })
     }
     if (!response.ok) {
@@ -284,18 +338,59 @@ export class ImportApi {
     }
   }
 
-  /** 单张图片上传（串行调用方负责一次只传一张）。 */
+  /**
+   * 单张图片上传：
+   * - 429 按响应体 retryAfter（秒）等待后重试；
+   * - 网络抖动或 5xx 做有限指数退避（500ms → 1000ms → 2000ms）；
+   * - 400 / 401 / 403 / 413 属于不可重试错误，立刻抛出。
+   */
   async upload(bytes: Blob, filename: string): Promise<UploadedImage> {
-    const form = new FormData()
-    form.append("file", bytes, filename)
-    const body = asRecord(
-      await this.request("/api/import/files", { method: "POST", body: form })
-    )
-    const url = asString(body.url)
-    if (!url) {
-      throw new ImportError("BAD_RESPONSE", "/api/import/files 没有返回 url")
+    for (let attempt = 0; ; attempt += 1) {
+      const form = new FormData()
+      form.append("file", bytes, filename)
+      try {
+        const body = asRecord(
+          await this.request("/api/import/files", {
+            method: "POST",
+            body: form
+          })
+        )
+        const url = asString(body.url)
+        if (!url) {
+          throw new ImportError(
+            "BAD_RESPONSE",
+            "/api/import/files 没有返回 url"
+          )
+        }
+        return { url }
+      } catch (error) {
+        if (
+          attempt >= this.maxUploadRetries ||
+          !(error instanceof ImportError)
+        ) {
+          throw error
+        }
+        if (error.code === "RATE_LIMITED") {
+          const seconds = Math.min(
+            MAX_RETRY_AFTER_SEC,
+            Math.max(0.2, error.retryAfter ?? 1)
+          )
+          await this.sleep(Math.round(seconds * 1000))
+          continue
+        }
+        // 已经等满 30 秒超时不再重复连等 3 次，避免断网/代理挂死时把确认窗拖住几分钟
+        const isFullTimeout =
+          error.code === "NETWORK" && error.customTitle === "请求 ciki 超时"
+        const retryableServerOrNet =
+          (error.code === "NETWORK" && !isFullTimeout) ||
+          (error.code === "HTTP" &&
+            typeof error.status === "number" &&
+            error.status >= 500 &&
+            error.status < 600)
+        if (!retryableServerOrNet) throw error
+        await this.sleep(this.backoffBaseMs * 2 ** attempt)
+      }
     }
-    return { url }
   }
 
   async createPage(input: CreatePageInput): Promise<CreatePageResult> {

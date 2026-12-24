@@ -12,11 +12,17 @@ export const SETTINGS_KEY = "settings"
 /** 源站正文读取方式：dom = 直接从已打开标签页 DOM 读取（不调 REST）；rest = 调 Confluence REST API。 */
 export type SourceReadMode = "dom" | "rest"
 
+export const DEFAULT_UPLOAD_CONCURRENCY = 4
+export const MIN_UPLOAD_CONCURRENCY = 1
+export const MAX_UPLOAD_CONCURRENCY = 6
+
 export interface Settings {
   confluenceUrl: string
   cikiUrl: string
   importToken: string
   sourceReadMode: SourceReadMode
+  /** 单页图片并发转存数（1–6，默认 4；源站回源下载仍由后台队列严格串行）。 */
+  uploadConcurrency: number
   /** 上次剪藏选的空间；空间列表接口不给 isDefault 标记，所以自己记一个。 */
   defaultSpaceId: string
   defaultSpaceName: string
@@ -31,6 +37,7 @@ export const EMPTY_SETTINGS: Settings = {
   cikiUrl: "",
   importToken: "",
   sourceReadMode: "dom",
+  uploadConcurrency: DEFAULT_UPLOAD_CONCURRENCY,
   defaultSpaceId: "",
   defaultSpaceName: "",
   defaultParentId: null,
@@ -40,6 +47,20 @@ export const EMPTY_SETTINGS: Settings = {
 
 export function normalizeReadMode(value: unknown): SourceReadMode {
   return value === "rest" ? "rest" : "dom"
+}
+
+export function normalizeUploadConcurrency(value: unknown): number {
+  const num =
+    typeof value === "number"
+      ? value
+      : typeof value === "string"
+        ? Number.parseInt(value.trim(), 10)
+        : Number.NaN
+  if (!Number.isFinite(num)) return DEFAULT_UPLOAD_CONCURRENCY
+  return Math.min(
+    MAX_UPLOAD_CONCURRENCY,
+    Math.max(MIN_UPLOAD_CONCURRENCY, Math.trunc(num))
+  )
 }
 
 /** 只接受 http(s)，去掉尾斜杠、query 与 hash：其它协议（file:/javascript:）一律不受理。 */
@@ -182,7 +203,11 @@ export async function loadSettings(): Promise<Settings> {
   const stored = await storageArea().get(SETTINGS_KEY)
   const value = stored[SETTINGS_KEY] as Partial<Settings> | undefined
   const merged = { ...EMPTY_SETTINGS, ...(value ?? {}) }
-  return { ...merged, sourceReadMode: normalizeReadMode(merged.sourceReadMode) }
+  return {
+    ...merged,
+    sourceReadMode: normalizeReadMode(merged.sourceReadMode),
+    uploadConcurrency: normalizeUploadConcurrency(merged.uploadConcurrency)
+  }
 }
 
 export async function saveSettings(

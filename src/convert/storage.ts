@@ -31,8 +31,12 @@ export interface ImageRef {
   kind: ImageRefKind
   /** 附件文件名 / drawio 图名 / 外链地址的最后一段。 */
   filename: string
-  /** 仅 external 或 DOM 模式已知下载地址的 attachment：原始图片地址。 */
+  /** 仅 external 或 DOM 模式已知下载地址的 attachment：原图下载地址。 */
   url?: string
+  /** 仅 DOM 模式：浏览器实际已加载的图片地址（用于精确命中浏览器 HTTP 缓存）。 */
+  loadedUrl?: string
+  /** 仅 DOM 模式：当前页加载的就是非缩略图原图，优先从浏览器缓存取字节。 */
+  preferCache?: boolean
   /** 仅 attachment：`ri:attachment` 里 `<ri:page>` 指到的页面（引用别页附件时才有）。 */
   pageId?: string
   /** 仅 DOM 模式内联图（如独立 <svg> 图表或 data:image/svg+xml）：直接上传无需再下载。 */
@@ -55,6 +59,8 @@ export interface ImageOutcome {
   status: ImageStatus
   /** 上传到 ciki 后拿到的图床地址。 */
   url?: string
+  /** 是否直接复用了浏览器已加载缓存（未向源站发起二次下载）。 */
+  cached?: boolean
   /** Confluence 原图下载链接（失败时留给「未转存」占位用）。 */
   downloadUrl?: string
   filename?: string

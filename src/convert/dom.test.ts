@@ -261,4 +261,39 @@ describe("Confluence 7.2 渲染页 DOM 提取", () => {
     expect(JSON.stringify(doc)).not.toContain("sh-confluence")
     expect(JSON.stringify(doc)).not.toContain('"text":"?"')
   })
+
+  it("区分原图与缩略图：原图标 preferCache=true，缩略图不走缓存而归一为原图下载地址", () => {
+    const html = `
+      <p><img class="confluence-embedded-image"
+              src="/download/attachments/46583618/original.png?version=1"
+              data-image-src="/download/attachments/46583618/original.png?version=1"
+              data-linked-resource-default-alias="original.png"
+              alt="原图"></p>
+      <p><img class="confluence-embedded-image confluence-thumbnail"
+              src="/download/thumbnails/46583618/thumb.png?version=1"
+              data-image-src="/download/attachments/46583618/thumb.png?version=1"
+              data-linked-resource-default-alias="thumb.png"
+              alt="缩略图"></p>
+    `
+    const { prepared } = convertDom(html)
+    expect(prepared.refs).toEqual([
+      {
+        index: 0,
+        kind: "attachment",
+        filename: "original.png",
+        url: "https://wiki.domain.com/download/attachments/46583618/original.png?version=1",
+        loadedUrl:
+          "https://wiki.domain.com/download/attachments/46583618/original.png?version=1",
+        preferCache: true,
+        alt: "原图"
+      },
+      {
+        index: 1,
+        kind: "attachment",
+        filename: "thumb.png",
+        url: "https://wiki.domain.com/download/attachments/46583618/thumb.png?version=1",
+        alt: "缩略图"
+      }
+    ])
+  })
 })

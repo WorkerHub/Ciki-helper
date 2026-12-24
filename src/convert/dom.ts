@@ -252,6 +252,18 @@ export function capturePageDom(
   }
   if (!body) return null
   const clone = body.cloneNode(true) as Element
+  // 把实时 DOM 上浏览器实际加载的 currentSrc 记到克隆节点上（HTML 属性里不含 currentSrc），
+  // 供后续判断是缩略图还是原图，以及精确命中浏览器 HTTP 缓存。
+  const liveImgs = body.querySelectorAll("img")
+  const clonedImgs = clone.querySelectorAll("img")
+  liveImgs.forEach((liveImg, index) => {
+    const clonedImg = clonedImgs[index]
+    if (!clonedImg) return
+    const loadedSrc = liveImg.currentSrc || ""
+    if (loadedSrc) {
+      clonedImg.setAttribute("data-ciki-loaded-src", loadedSrc)
+    }
+  })
   clone.querySelector("#ciki-import-button")?.remove()
   return {
     title: extractTitle(doc),
@@ -274,6 +286,29 @@ function resolveUrl(raw: string, pageUrl: string): string {
   } catch {
     return ""
   }
+}
+
+/**
+ * 判断页面实际加载的 `<img>` 是否为 Confluence 缩略图。
+ * 命中缩略图时绝不复用缓存，而是按 fullUrl（/download/attachments/...）向源站拉高清原图。
+ */
+export function isThumbnailImage(
+  img: Element,
+  loadedUrl: string,
+  fullUrl: string
+): boolean {
+  if (img.classList.contains("confluence-thumbnail")) return true
+  if (loadedUrl.includes("/download/thumbnails/")) return true
+  if (loadedUrl && fullUrl) {
+    try {
+      if (new URL(loadedUrl).pathname !== new URL(fullUrl).pathname) {
+        return true
+      }
+    } catch {
+      // 地址异常时保守按非缩略图外的逻辑处理
+    }
+  }
+  return false
 }
 
 /** Confluence 缩略图地址归一为原图下载地址：/download/thumbnails/... → /download/attachments/... */
@@ -460,11 +495,16 @@ export function parseDomHtml(
       return
     }
 
+    const loadedRaw = (
+      img.getAttribute("data-ciki-loaded-src") ||
+      img.getAttribute("src") ||
+      ""
+    ).trim()
+    img.removeAttribute("data-ciki-loaded-src")
     const rawUrl = (
       img.getAttribute("data-image-src") ||
       img.getAttribute("data-src") ||
-      img.getAttribute("src") ||
-      ""
+      loadedRaw
     ).trim()
     if (!rawUrl) {
       img.remove()
@@ -511,7 +551,11 @@ export function parseDomHtml(
       return
     }
     const normalizedUrl = normalizeConfluenceImageUrl(resolved, confluenceUrl)
+    const loadedUrl = resolveUrl(loadedRaw, pageUrl)
     const sameOrigin = isSameOrigin(normalizedUrl, confluenceUrl)
+    const isThumbnail = isThumbnailImage(img, loadedUrl, normalizedUrl)
+    const preferCache =
+      sameOrigin && !isThumbnail && Boolean(loadedUrl || normalizedUrl)
     const filename =
       img.getAttribute("data-linked-resource-default-alias")?.trim() ||
       filenameFromUrl(normalizedUrl)
@@ -527,6 +571,9 @@ export function parseDomHtml(
       kind: sameOrigin ? "attachment" : "external",
       filename,
       url: normalizedUrl,
+      ...(preferCache
+        ? { loadedUrl: loadedUrl || normalizedUrl, preferCache: true }
+        : {}),
       alt
     })
     img.setAttribute("data-ciki-img-ref", String(index))

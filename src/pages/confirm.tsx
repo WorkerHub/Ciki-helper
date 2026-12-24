@@ -62,6 +62,10 @@ export function Confirm() {
   const [conflict, setConflict] = useState("create_copy")
   const [conflictExists, setConflictExists] = useState(false)
   const [progress, setProgress] = useState<string[]>([])
+  const [progressRatio, setProgressRatio] = useState<{
+    current: number
+    total: number
+  } | null>(null)
   const [result, setResult] = useState<ImportResult | null>(null)
   const [failure, setFailure] = useState<FailureView | null>(null)
   const contextRef = useRef<ImportContext | null>(null)
@@ -191,6 +195,7 @@ export function Confirm() {
     }
     setPhase("running")
     setProgress([])
+    setProgressRatio(null)
     try {
       const outcome = await executeImport(
         context,
@@ -201,12 +206,17 @@ export function Confirm() {
           conflict: conflict === "update" ? "update" : "create_copy"
         },
         (update: ProgressUpdate) => {
+          const hasCount =
+            typeof update.current === "number" &&
+            typeof update.total === "number" &&
+            update.total > 0
+          setProgressRatio(
+            hasCount ? { current: update.current!, total: update.total! } : null
+          )
           setProgress((lines) => [
             ...lines,
             `${update.step}${update.detail ? `：${update.detail}` : ""}${
-              update.current && update.total
-                ? `（${update.current}/${update.total}）`
-                : ""
+              hasCount ? `（${update.current}/${update.total}）` : ""
             }`
           ])
         }
@@ -389,10 +399,27 @@ export function Confirm() {
 
             {phase === "running" ? (
               <div className="space-y-2 text-sm">
-                <div className="flex items-center gap-2">
-                  <Loader2 className="animate-spin" /> 正在剪藏中…
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Loader2 className="animate-spin" /> 正在剪藏中…
+                  </div>
+                  {progressRatio ? (
+                    <span className="text-xs font-medium tabular-nums text-muted-foreground">
+                      {progressRatio.current}/{progressRatio.total}
+                    </span>
+                  ) : null}
                 </div>
-                <div className="text-xs text-muted-foreground">
+                {progressRatio ? (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full bg-primary transition-all duration-150"
+                      style={{
+                        width: `${Math.min(100, Math.round((progressRatio.current / progressRatio.total) * 100))}%`
+                      }}
+                    />
+                  </div>
+                ) : null}
+                <div className="truncate text-xs text-muted-foreground">
                   {progress[progress.length - 1] || "准备中…"}
                 </div>
               </div>
@@ -402,10 +429,17 @@ export function Confirm() {
               <div className="space-y-3">
                 <Alert>
                   <AlertTitle>已写入 ciki</AlertTitle>
-                  <AlertDescription>
-                    {result.report.conflict === "update"
-                      ? "同名页已更新（生成新版本）"
-                      : "已另存为新页面"}
+                  <AlertDescription className="space-y-1">
+                    {result.report.title ? (
+                      <div className="font-medium text-foreground break-words">
+                        {result.report.title}
+                      </div>
+                    ) : null}
+                    <div>
+                      {result.report.conflict === "update"
+                        ? "同名页已更新（生成新版本）"
+                        : "已另存为新页面"}
+                    </div>
                   </AlertDescription>
                 </Alert>
                 <Button asChild className="w-full">

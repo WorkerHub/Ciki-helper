@@ -342,6 +342,76 @@ describe("导入接口的空间参数（契约：space_id）", () => {
     expect(file.type).toBe("image/svg+xml")
   })
 
+  it("upload() 遇 429 按响应体 retryAfter（秒）等待后重试成功", async () => {
+    const waits: number[] = []
+    let attempt = 0
+    vi.stubGlobal("fetch", async () => {
+      attempt += 1
+      if (attempt === 1) {
+        return jsonResponse({ error: "Too many requests", retryAfter: 2 }, 429)
+      }
+      return jsonResponse(
+        {
+          url: "/api/files/imports/0f3c1a2b-4d5e-4f60-8a9b-0c1d2e3f4a5b.png"
+        },
+        201
+      )
+    })
+    const api = new ImportApi(CIKI, "t", {
+      sleep: async (ms) => {
+        waits.push(ms)
+      }
+    })
+    const uploaded = await api.upload(
+      new Blob(["x"], { type: "image/png" }),
+      "a.png"
+    )
+    expect(uploaded.url).toContain("/api/files/imports/")
+    expect(attempt).toBe(2)
+    expect(waits).toEqual([2000])
+  })
+
+  it("upload() 遇网络抖动与 5xx 按有限指数退避重试，400/413/401 不重试", async () => {
+    const waits: number[] = []
+    let attempt = 0
+    vi.stubGlobal("fetch", async () => {
+      attempt += 1
+      if (attempt === 1) throw new Error("network reset")
+      if (attempt === 2) return jsonResponse({ error: "D1 busy" }, 503)
+      return jsonResponse(
+        {
+          url: "/api/files/imports/0f3c1a2b-4d5e-4f60-8a9b-0c1d2e3f4a5b.png"
+        },
+        201
+      )
+    })
+    const api = new ImportApi(CIKI, "t", {
+      backoffBaseMs: 500,
+      sleep: async (ms) => {
+        waits.push(ms)
+      }
+    })
+    const uploaded = await api.upload(
+      new Blob(["x"], { type: "image/png" }),
+      "a.png"
+    )
+    expect(uploaded.url).toContain("/api/files/imports/")
+    expect(attempt).toBe(3)
+    expect(waits).toEqual([500, 1000])
+
+    for (const status of [400, 401, 413]) {
+      let calls = 0
+      vi.stubGlobal("fetch", async () => {
+        calls += 1
+        return jsonResponse({ error: "rejected" }, status)
+      })
+      await expect(
+        api.upload(new Blob(["x"], { type: "image/png" }), "bad.png")
+      ).rejects.toBeDefined()
+      expect(calls).toBe(1)
+    }
+  })
+
   it("上传超限返回 413 FILE_TOO_LARGE 时给出可读的体积上限提示", async () => {
     stubFetch(() =>
       jsonResponse(
@@ -380,5 +450,27 @@ describe("导入接口的空间参数（契约：space_id）", () => {
       code: "NETWORK",
       title: "请求 ciki 超时"
     })
+  })
+
+  it("upload() 完整超时不连续重试 3 次，避免断连时卡死小窗", async () => {
+    let calls = 0
+    vi.stubGlobal("fetch", (_url: string, init?: RequestInit) => {
+      calls += 1
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(init.signal?.reason)
+        )
+      })
+    })
+    await expect(
+      new ImportApi(CIKI, "t", {
+        timeoutMs: 20,
+        sleep: async () => undefined
+      }).upload(new Blob(["x"], { type: "image/png" }), "a.png")
+    ).rejects.toMatchObject({
+      code: "NETWORK",
+      title: "请求 ciki 超时"
+    })
+    expect(calls).toBe(1)
   })
 })

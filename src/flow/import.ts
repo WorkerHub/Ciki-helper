@@ -1,9 +1,10 @@
 /**
- * 整页搬运的编排：解析基址 → 取正文 → 附件清单 → 确认 → 图片串行下载/上传 → 转换 → 建页。
+ * 整页搬运的编排：解析正文（DOM 或 REST）→ 确认 → 图片缓存/下载/4并发上传 → 转换 → 建页。
  *
  * 分工：这里只做顺序与判定，不碰 DOM 之外的东西（转换器负责 DOM），
- * 网络请求全部经后台的 Confluence 队列或 ciki 导入接口。
- * 红线：图片逐张来（零并发）；遇到 429 / 登录失效立即整次停手，不重试。
+ * 源站网络请求全部经后台的 ConfluenceQueue（严格串行、100–300ms 随机间隔）；
+ * Ciki 图片上传与站外图下载按并发池（默认 4）提速，全部落盘后再提交正文；
+ * 遇到源站 429 / 登录失效立即整次停手，不重试。
  */
 
 import {
@@ -60,9 +61,11 @@ import type { CapturedPageDom, PageProbe } from "@/shared/messages"
 import { sendMessage } from "@/shared/messages"
 import {
   baseCandidates,
+  DEFAULT_UPLOAD_CONCURRENCY,
   isConfigured,
   isSameOrigin,
   loadSettings,
+  normalizeUploadConcurrency,
   originOf,
   permissionPattern,
   type Settings,
@@ -71,6 +74,9 @@ import {
 
 /** ciki 的 contentJson 上限（契约：1,000,000 字节）。 */
 export const MAX_CONTENT_JSON_BYTES = 1_000_000
+
+/** 图片处理并发池默认上限（可在设置页 1–6 调整；源站下载仍由后台 ConfluenceQueue 严格串行）。 */
+export const IMAGE_UPLOAD_CONCURRENCY = DEFAULT_UPLOAD_CONCURRENCY
 
 export interface ImportJob {
   runId: string
@@ -105,6 +111,7 @@ export type PreparedDocument =
 
 export interface ImportContext {
   settings: Settings
+  tabId: number
   base: string
   content: ConfluenceContent
   attachments: ReturnType<typeof indexAttachments>
@@ -395,6 +402,7 @@ export async function prepareImport(
   return {
     context: {
       settings,
+      tabId: job.tabId,
       base,
       content,
       attachments,
@@ -675,6 +683,21 @@ function attachmentDownloadGuess(
   return `${context.base}/download/attachments/${encodeURIComponent(pageId)}/${encodeURIComponent(filename)}`
 }
 
+async function tryReadTabCachedImage(
+  context: ImportContext,
+  url: string,
+  filename: string
+): Promise<DownloadedImage | null> {
+  if (!context.tabId || !url) return null
+  const reply = await sendMessage<DownloadedImage | null>({
+    type: "confluence:tab-image",
+    tabId: context.tabId,
+    url,
+    filename
+  })
+  return reply.ok ? reply.data : null
+}
+
 async function pipelineAttachmentRef(
   context: ImportContext,
   ref: ImageRef
@@ -683,6 +706,36 @@ async function pipelineAttachmentRef(
   if (attachment) return uploadOne(context, attachment)
   const address = ref.url?.trim() || attachmentDownloadGuess(context, ref)
   if (address) {
+    // DOM 模式下页面加载的本身就是原图：先向源站标签页读浏览器缓存（零二次请求），
+    // 只有缩略图或缓存未命中时才走后台队列向源站下载高清图。
+    if (ref.preferCache) {
+      const cached = await tryReadTabCachedImage(
+        context,
+        ref.loadedUrl || address,
+        ref.filename
+      )
+      if (cached) {
+        try {
+          const outcome = await uploadBlobOne(
+            context,
+            { url: address, filename: ref.filename, index: ref.index },
+            cached
+          )
+          return outcome.status === "uploaded"
+            ? { ...outcome, cached: true }
+            : keepOriginalHint(outcome)
+        } catch (error) {
+          const value = toImportError(error)
+          if (value.stop) throw value
+          return {
+            status: "failed",
+            filename: ref.filename,
+            downloadUrl: address,
+            reason: `${describeImportError(error)}，已保留原地址`
+          }
+        }
+      }
+    }
     return uploadByAddress(context, {
       url: address,
       filename: ref.filename,
@@ -735,40 +788,106 @@ async function uploadInlineRef(
   }
 }
 
-async function runImagePipeline(
+async function processOneRef(
   context: ImportContext,
-  onProgress: (update: ProgressUpdate) => void
+  ref: ImageRef
+): Promise<ImageOutcome> {
+  // 站外图、附件与内联 SVG 走同一条「取字节 → 上传 → 回填」链路；分类只影响取字节通道
+  if (ref.inlineData) return uploadInlineRef(context, ref)
+  if (ref.kind === "external") {
+    return uploadByAddress(context, {
+      url: ref.url ?? "",
+      filename: ref.filename,
+      index: ref.index
+    })
+  }
+  return pipelineAttachmentRef(context, ref)
+}
+
+/**
+ * 受控并发图片管线（默认并发池 = 4）：
+ * - 同 key 图片按分组去重，只下载/上传一次，所有引用共享同一个结果；
+ * - 源站回源下载仍由后台 ConfluenceQueue 全局串行兜底；
+ * - 任一任务触发致命错误（如源站 429 / 登录失效）时立刻停止派发后续任务；
+ * - 全部图片落盘拿到图床地址后才返回，确保 POST /api/import/pages 顺序不变。
+ */
+export async function runImagePipeline(
+  context: ImportContext,
+  onProgress: (update: ProgressUpdate) => void,
+  concurrency = normalizeUploadConcurrency(context.settings?.uploadConcurrency)
 ): Promise<Map<number, ImageOutcome>> {
   const outcomes = new Map<number, ImageOutcome>()
-  const cache = new Map<string, ImageOutcome>()
   const refs = context.prepared.refs
-  for (let index = 0; index < refs.length; index += 1) {
-    const ref = refs[index]
-    onProgress({
-      step: "图片",
-      detail: ref.filename || `第 ${index + 1} 张`,
-      current: index + 1,
-      total: refs.length
-    })
+  if (refs.length === 0) return outcomes
+
+  // 按 cacheKey 合并重复图片：每组只由首个代表 ref 执行一次下载与上传
+  const groups: { representative: ImageRef; members: ImageRef[] }[] = []
+  const groupByKey = new Map<
+    string,
+    { representative: ImageRef; members: ImageRef[] }
+  >()
+  for (const ref of refs) {
     const key = cacheKeyFor(ref)
-    const cached = key ? cache.get(key) : undefined
-    if (cached) {
-      outcomes.set(ref.index, cached)
-      continue
+    if (key) {
+      const existing = groupByKey.get(key)
+      if (existing) {
+        existing.members.push(ref)
+        continue
+      }
+      const group = { representative: ref, members: [ref] }
+      groupByKey.set(key, group)
+      groups.push(group)
+    } else {
+      groups.push({ representative: ref, members: [ref] })
     }
-    // 站外图、附件与内联 SVG 走同一条「取字节 → 上传 → 回填」链路；分类只影响取字节通道
-    const outcome = ref.inlineData
-      ? await uploadInlineRef(context, ref)
-      : ref.kind === "external"
-        ? await uploadByAddress(context, {
-            url: ref.url ?? "",
-            filename: ref.filename,
-            index: ref.index
-          })
-        : await pipelineAttachmentRef(context, ref)
-    if (key) cache.set(key, outcome)
-    outcomes.set(ref.index, outcome)
   }
+
+  let cursor = 0
+  let completed = 0
+  let fatalError: unknown = null
+  const workerCount = Math.max(1, Math.min(concurrency, groups.length))
+
+  onProgress({
+    step: "图片",
+    detail: groups[0]?.representative.filename || "并发转存中",
+    current: 0,
+    total: refs.length
+  })
+
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (fatalError !== null) return
+      const currentIndex = cursor
+      cursor += 1
+      if (currentIndex >= groups.length) return
+      const group = groups[currentIndex]
+      onProgress({
+        step: "图片",
+        detail: group.representative.filename || `第 ${currentIndex + 1} 张`,
+        current: completed,
+        total: refs.length
+      })
+      try {
+        const outcome = await processOneRef(context, group.representative)
+        for (const member of group.members) {
+          outcomes.set(member.index, outcome)
+          completed += 1
+          onProgress({
+            step: "图片",
+            detail: member.filename || `第 ${completed} 张`,
+            current: completed,
+            total: refs.length
+          })
+        }
+      } catch (error) {
+        if (fatalError === null) fatalError = error
+        return
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => worker()))
+  if (fatalError !== null) throw fatalError
   return outcomes
 }
 
@@ -777,8 +896,12 @@ export async function executeImport(
   decision: ConfirmDecision,
   onProgress: (update: ProgressUpdate) => void
 ): Promise<ImportResult> {
-  onProgress({ step: "读取图片", detail: "逐张下载并上传" })
-  const outcomes = await runImagePipeline(context, onProgress)
+  onProgress({ step: "读取图片", detail: "准备转存" })
+  const outcomes = await runImagePipeline(
+    context,
+    onProgress,
+    normalizeUploadConcurrency(context.settings.uploadConcurrency)
+  )
 
   onProgress({ step: "转换正文" })
   const rendered =
@@ -841,6 +964,9 @@ export async function executeImport(
   const uploaded = [...outcomes.values()].filter(
     (outcome) => outcome.status === "uploaded"
   ).length
+  const cached = [...outcomes.values()].filter(
+    (outcome) => outcome.status === "uploaded" && outcome.cached
+  ).length
   const failed = [...outcomes.values()]
     .filter((outcome) => outcome.status === "failed")
     .map((outcome) => ({
@@ -859,6 +985,7 @@ export async function executeImport(
     images: {
       total: context.prepared.refs.length,
       uploaded,
+      cached,
       failed
     },
     attachmentLinks: rendered.attachmentLinks,

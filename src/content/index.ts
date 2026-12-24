@@ -17,6 +17,7 @@ import {
   resolveSiteRoles
 } from "@/shared/settings"
 import { createBridge } from "./bridge"
+import { readCachedImageFromTab } from "./cached-image"
 import {
   BUTTON_ID,
   mountConfluenceButton,
@@ -69,7 +70,7 @@ async function startRun(): Promise<Reply<{ runId: string }>> {
 function listenForPopup(): void {
   chrome.runtime.onMessage.addListener(
     (
-      message: { type?: string } | undefined,
+      message: { type?: string; url?: unknown; filename?: unknown } | undefined,
       _sender: unknown,
       sendResponse: (value: unknown) => void
     ) => {
@@ -95,6 +96,15 @@ function listenForPopup(): void {
           sendResponse(ok(captured))
         }
         return false
+      }
+      if (message?.type === "page:read-cached-image") {
+        const url = typeof message.url === "string" ? message.url : ""
+        const filename =
+          typeof message.filename === "string" ? message.filename : ""
+        void readCachedImageFromTab(url, filename)
+          .then((data) => sendResponse(ok(data)))
+          .catch(() => sendResponse(ok(null)))
+        return true
       }
       return false
     }
