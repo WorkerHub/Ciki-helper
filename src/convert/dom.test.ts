@@ -239,4 +239,26 @@ describe("Confluence 7.2 渲染页 DOM 提取", () => {
     expect(images[0].attrs.src).toBe(uploadedSvg)
     expect(images[1].attrs.src).toBe(uploadedSvg)
   })
+
+  it("DOM 模式下 SyntaxHighlighter 带 sh-confluence 与 .toolbar > ? 时正确识别语言且不残留 ?", () => {
+    const html = `
+      <div class="code panel pdl">
+        <div class="codeContent panelContent pdl">
+          <div class="syntaxhighlighter nogutter sh-confluence java">
+            <div class="toolbar"><span><a class="toolbar_item command_help help">?</a></span></div>
+            <table><tbody><tr>
+              <td class="code"><div class="line"><code class="java keyword">System.out.println("ok");</code></div></td>
+            </tr></tbody></table>
+          </div>
+        </div>
+      </div>
+    `
+    const { doc, cleaned } = convertDom(html)
+    const blocks = nodesOfType(doc, "codeBlock")
+    expect(blocks).toHaveLength(1)
+    expect(blocks[0].attrs).toEqual({ language: "java", collapsed: false })
+    expect(cleaned).not.toContain("?")
+    expect(JSON.stringify(doc)).not.toContain("sh-confluence")
+    expect(JSON.stringify(doc)).not.toContain('"text":"?"')
+  })
 })
