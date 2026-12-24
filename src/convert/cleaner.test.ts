@@ -145,6 +145,30 @@ describe("形态二：SyntaxHighlighter 表格型代码块", () => {
   it("后续正文保留", () => {
     expect(cleaned).toContain("代码块后面的正文")
   })
+
+  it("忽略 sh-confluence / theme-* 等状态类名，并连同 .toolbar 里的 ? 一并移除", () => {
+    const html = `
+      <div class="syntaxhighlighter nogutter ie show-columns showcolumns SH-Confluence Theme-Default syntaxhighlighter-custom java">
+        <div class="toolbar"><span><a class="toolbar_item command_help help" href="#">?</a></span></div>
+        <table><tbody><tr>
+          <td class="code">
+            <div class="container">
+              <div class="line number1"><code class="java keyword">public</code> <code class="java keyword">class</code> <code class="java plain">App {}</code></div>
+            </div>
+          </td>
+        </tr></tbody></table>
+      </div>
+    `
+    const result = cleanConfluenceHtml(html)
+    const resultStats = analyzeHtml(result)
+    expect(resultStats.codeBlocks).toHaveLength(1)
+    expect(resultStats.codeBlocks[0]?.lang).toBe("java")
+    expect(result).toContain('<code class="language-java">')
+    expect(result).toContain("public class App {}")
+    expect(result).not.toContain("sh-confluence")
+    expect(result).not.toContain("?")
+    expect(result).not.toContain("toolbar")
+  })
 })
 
 /**
