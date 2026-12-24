@@ -19,6 +19,8 @@ export interface ImportReport {
   images: {
     total: number
     uploaded: number
+    /** 其中直接复用浏览器已加载缓存、未向源站二次下载的张数。 */
+    cached?: number
     failed: FailedImage[]
   }
   attachmentLinks: { filename: string; url: string }[]
@@ -30,10 +32,12 @@ export interface ImportReport {
 
 export function reportLines(report: ImportReport): string[] {
   const lines: string[] = []
+  if (report.title) lines.push(`文章标题：${report.title}`)
   if (report.spaceName) lines.push(`已写入空间：${report.spaceName}`)
   const images = report.images
   lines.push(
     `图片 ${images.total} 张：转存 ${images.uploaded} 张` +
+      (images.cached ? `（复用浏览器缓存 ${images.cached} 张）` : "") +
       (images.failed.length ? `，未转存 ${images.failed.length} 张` : "")
   )
   for (const failure of images.failed) {

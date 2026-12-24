@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest"
 import {
   baseCandidates,
+  DEFAULT_UPLOAD_CONCURRENCY,
   EMPTY_SETTINGS,
   isConfigured,
   isSameOrigin,
   matchesBaseUrl,
   normalizeHttpUrl,
+  normalizeUploadConcurrency,
   originOf,
   permissionPattern,
   resolveSiteRoles,
@@ -174,5 +176,19 @@ describe("站点角色分流（含同源反代部署）", () => {
     expect(
       resolveSiteRoles("https://intranet.example.com/p/1", nested)
     ).toEqual({ confluence: false, ciki: true })
+  })
+})
+
+describe("图片上传并发数配置归一", () => {
+  it("合法值 1–6 原样保留（含字符串输入），越界夹紧，非法回默认 4", () => {
+    expect(normalizeUploadConcurrency(1)).toBe(1)
+    expect(normalizeUploadConcurrency("6")).toBe(6)
+    expect(normalizeUploadConcurrency(0)).toBe(1)
+    expect(normalizeUploadConcurrency(-5)).toBe(1)
+    expect(normalizeUploadConcurrency(20)).toBe(6)
+    expect(normalizeUploadConcurrency("abc")).toBe(DEFAULT_UPLOAD_CONCURRENCY)
+    expect(normalizeUploadConcurrency(undefined)).toBe(
+      DEFAULT_UPLOAD_CONCURRENCY
+    )
   })
 })

@@ -32,6 +32,13 @@ export type RequestMessage =
   /** content script / popup 请求开确认小窗。 */
   | { type: "run:prepare"; tabId?: number; probe?: PageProbe }
   | { type: "confluence:dom"; tabId: number; pageUrl: string }
+  /** 从已打开的源站标签页读取浏览器已缓存的原图字节（零网络请求，未命中返回 null）。 */
+  | {
+      type: "confluence:tab-image"
+      tabId: number
+      url: string
+      filename: string
+    }
   | { type: "confluence:json"; url: string }
   | { type: "confluence:bytes"; url: string }
   /** 站外图床的字节下载：不带浏览器会话，只认用户为该域名授予的可选权限。 */
@@ -43,6 +50,7 @@ export type RequestMessage =
   | { type: "settings:changed" }
   | { type: "page:start" }
   | { type: "page:capture-dom" }
+  | { type: "page:read-cached-image"; url: string; filename: string }
 
 export type Reply<T> =
   | { ok: true; data: T }

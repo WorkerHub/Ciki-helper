@@ -22,6 +22,7 @@ import {
   loadSettings,
   normalizeHttpUrl,
   normalizeReadMode,
+  normalizeUploadConcurrency,
   notifySettingsChanged,
   permissionPattern,
   type Settings,
@@ -89,7 +90,8 @@ export function Options() {
       confluenceUrl: confluence,
       cikiUrl: ciki,
       importToken: form.importToken.trim(),
-      sourceReadMode: normalizeReadMode(form.sourceReadMode)
+      sourceReadMode: normalizeReadMode(form.sourceReadMode),
+      uploadConcurrency: normalizeUploadConcurrency(form.uploadConcurrency)
     }
     if (previous.confluenceUrl !== confluence) {
       patch.confluenceBase = ""
@@ -272,6 +274,34 @@ export function Options() {
               页面 DOM
               读取直接从当前已打开页面提取正文，只按图片原址下载附件原图；
               如需按 storage 源码读取，可切回 REST API。
+            </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <Label>图片上传并发数</Label>
+            <Select
+              value={String(form.uploadConcurrency)}
+              onValueChange={(value) =>
+                update({
+                  uploadConcurrency: normalizeUploadConcurrency(value)
+                })
+              }
+            >
+              <SelectTrigger className="w-full">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="1">1（逐张串行，最稳）</SelectItem>
+                <SelectItem value="2">2</SelectItem>
+                <SelectItem value="3">3</SelectItem>
+                <SelectItem value="4">4（默认推荐）</SelectItem>
+                <SelectItem value="5">5</SelectItem>
+                <SelectItem value="6">6</SelectItem>
+              </SelectContent>
+            </Select>
+            <p className="text-xs text-muted-foreground">
+              控制同时上传到 ciki 的图片数量（源站回源下载始终严格串行）。
+              如遇代理或网络建连异常，可调成 1 或 2 排查。
             </p>
           </div>
 
